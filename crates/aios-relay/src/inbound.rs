@@ -12,7 +12,7 @@ use super::activity::ActivityTracker;
 use super::config::same_ident;
 use super::conflicts::{ConflictRegistry, ConflictWarning};
 use super::health::{ConnReporter, SubReporter};
-use super::protocol::{self, Manifest, SignatureVerdict, SyncE3dFileMsg};
+use super::protocol::{self, Manifest, SyncE3dFileMsg};
 use super::runtime::{RelayContext, SharedContext};
 use super::store::{Direction, InboxSettlement, LedgerRow, RelayStore, StoredPeer, VerifyStatus};
 use super::transport::{ArchiveTransfer, MqttBus};
@@ -31,6 +31,8 @@ pub enum InboxState {
     Done,
     Dead,
     Superseded,
+    Quarantined,
+    SettlementPending,
 }
 
 impl InboxState {
@@ -40,6 +42,8 @@ impl InboxState {
             InboxState::Running => "running",
             InboxState::Done => "done",
             InboxState::Dead => "dead",
+            InboxState::Quarantined => "quarantined",
+            InboxState::SettlementPending => "settlement_pending",
             InboxState::Superseded => "superseded",
         }
     }
@@ -50,6 +54,8 @@ impl InboxState {
             "running" => Some(InboxState::Running),
             "done" => Some(InboxState::Done),
             "dead" => Some(InboxState::Dead),
+            "quarantined" => Some(InboxState::Quarantined),
+            "settlement_pending" => Some(InboxState::SettlementPending),
             "superseded" => Some(InboxState::Superseded),
             _ => None,
         }
@@ -88,6 +94,13 @@ pub struct InboxRow {
     pub last_status: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub settled_at: Option<String>,
+    pub settle_attempts: u32,
+    pub group_id: Option<String>,
+    pub project_code: Option<String>,
+    pub receiver: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,11 +112,14 @@ pub enum EnqueueOutcome {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct InboxCounts {
+    pub unavailable: bool,
     pub pending: usize,
     pub running: usize,
     pub retrying: usize,
     pub dead: usize,
     pub done: usize,
+    pub quarantined: usize,
+    pub settlement_pending: usize,
 }
 
 pub fn backoff_secs(attempts: u32) -> u64 {
@@ -111,6 +127,20 @@ pub fn backoff_secs(attempts: u32) -> u64 {
     pow.saturating_mul(BACKOFF_BASE_SECS).min(BACKOFF_MAX_SECS)
 }
 
+async fn enqueue_current(context: &RelayContext, items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
+    let store = context.store.clone();
+    let activation = context.activation.clone();
+    let now = context.clock.now_utc();
+    match tokio::task::spawn_blocking(move || store.enqueue_scoped(&items, now, &activation)).await {
+        Ok(Ok(v)) => v,
+        _ => {
+            log::warn!("协同组已切换或收件写入失败，等待新清单");
+            vec![]
+        }
+    }
+}
+
+#[cfg(test)]
 pub async fn enqueue_at(sqlite_path: PathBuf, items: Vec<InboxItem>, now: DateTime<Utc>) -> Vec<EnqueueOutcome> {
     if items.is_empty() {
         return Vec::new();
@@ -135,9 +165,15 @@ pub async fn counts_at(sqlite_path: PathBuf) -> InboxCounts {
         Ok(Ok(counts)) => counts,
         Ok(Err(error)) => {
             log::debug!("[relay-inbox] 读计数失败: {error}");
-            InboxCounts::default()
+            InboxCounts {
+                unavailable: true,
+                ..InboxCounts::default()
+            }
         }
-        Err(_) => InboxCounts::default(),
+        Err(_) => InboxCounts {
+            unavailable: true,
+            ..InboxCounts::default()
+        },
     }
 }
 
@@ -236,23 +272,90 @@ pub(crate) async fn run_worker(
             }
         };
         let sqlite = context.paths.sqlite.clone();
-        let settle_now = context.clock.now_utc();
         let _guard = context.activity.begin(&row);
-        let outcome = land_inbox_item(&context, &row, backup_keep).await;
+        let outcome = if row.state == InboxState::SettlementPending {
+            recover_swap(&context, &row).await
+        } else {
+            land_inbox_item(&context, &row, backup_keep).await
+        };
+        let finished = context.clock.now_utc();
         if matches!(outcome, LandOutcome::Landed { .. }) {
-            landed_since_idle = true;
+            let _ = context.store.mark_landed(&row.id, finished);
         }
-        settle_at(sqlite, row, outcome, max_attempts, settle_now).await;
+        let id = row.id.clone();
+        let target = context
+            .files
+            .path_of(&row.file_name)
+            .or_else(|| row.target_path.as_ref().map(PathBuf::from));
+        if let LandOutcome::NeedsRepair(reason) = &outcome {
+            if let Err(error) = context.store.postpone_settlement(&id, reason, finished) {
+                log::warn!("收件恢复失败 {id}: {error}");
+            }
+            if sleep_or_stop(&mut stop_rx, Duration::from_millis(300)).await {
+                return;
+            }
+            continue;
+        }
+        let landed = matches!(outcome, LandOutcome::Landed { .. });
+        let mut retries = 0;
+        loop {
+            if settle_result(
+                sqlite.clone(),
+                row.clone(),
+                outcome.clone(),
+                max_attempts,
+                finished,
+                context.clock.now_utc(),
+            )
+            .await
+            {
+                if landed {
+                    landed_since_idle = true;
+                    context.manifest.note_held_changed();
+                    if let Some(target) = target.as_ref() {
+                        prune_ordered(&context.store, target, backup_keep);
+                    }
+                }
+                break;
+            }
+            retries += 1;
+            if let Ok(Some(_)) = context.store.pending_swap(&id) {
+                let _ =
+                    context
+                        .store
+                        .postpone_settlement(&id, "台账结算失败，正在核对副本", context.clock.now_utc());
+                break;
+            }
+            if sleep_or_stop(&mut stop_rx, Duration::from_secs(1u64 << retries.min(5))).await {
+                return;
+            }
+        }
     }
 }
 
-pub(crate) async fn settle_at(
+#[cfg(test)]
+async fn settle_at(sqlite: PathBuf, row: InboxRow, outcome: LandOutcome, attempts: u32, now: DateTime<Utc>) {
+    assert!(settle_result(sqlite, row, outcome, attempts, now, now).await);
+}
+
+async fn settle_result(
     sqlite_path: PathBuf,
     row: InboxRow,
     outcome: LandOutcome,
     max_attempts: u32,
     now: DateTime<Utc>,
-) {
+    settled: DateTime<Utc>,
+) -> bool {
+    let receipt = match &outcome {
+        LandOutcome::Landed {
+            sesno_seen: Some(sn), ..
+        } => row.dbnum.map(|n| (n, row.file_name.clone(), *sn)),
+        LandOutcome::Skipped { reason } if reason.starts_with("already_current:") => row
+            .dbnum
+            .zip(row.declared_sesno)
+            .map(|(n, s)| (n, row.file_name.clone(), s)),
+        _ => None,
+    };
     let make_row = |status: VerifyStatus, detail: Option<String>, sesno_seen: Option<u32>| {
         let mut ledger_row = LedgerRow::new(
             row.msg_id.clone(),
@@ -270,7 +373,12 @@ pub(crate) async fn settle_at(
     };
 
     let (ledger_rows, inbox_update) = match outcome {
-        LandOutcome::Landed { status, detail, sesno_seen } => {
+        LandOutcome::NeedsRepair(_) => return false,
+        LandOutcome::Landed {
+            status,
+            detail,
+            sesno_seen,
+        } => {
             log::info!(
                 "[relay-inbox] {} 落盘完成 ({}) sesno={:?} 第 {} 次尝试",
                 row.file_name,
@@ -330,14 +438,22 @@ pub(crate) async fn settle_at(
     let id_for_log = row.id.clone();
     let row_id = row.id;
     match tokio::task::spawn_blocking(move || {
-        RelayStore::new(&sqlite_path).settle_inbox_and_ledger(&row_id, &ledger_rows, &inbox_update, now)
+        RelayStore::new(&sqlite_path).settle_inbox_and_ledger(
+            &row_id,
+            &ledger_rows,
+            &inbox_update,
+            now,
+            receipt.as_ref().map(|(n, f, s)| (*n, f.as_str(), *s)),
+            settled,
+        )
     })
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => return true,
         Ok(Err(error)) => log::warn!("[relay-inbox] settle {id_for_log} 失败: {error}"),
         Err(error) => log::warn!("[relay-inbox] settle {id_for_log} 任务异常: {error}"),
     }
+    false
 }
 
 async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_id: &str) -> usize {
@@ -389,7 +505,7 @@ async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_
         });
     }
     RelayStore::new(&context.paths.sqlite).record_ledger(skipped_rows).await;
-    let outcomes = enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc()).await;
+    let outcomes = enqueue_current(context, items).await;
     let queued = outcomes
         .iter()
         .filter(|outcome| matches!(outcome, EnqueueOutcome::Queued { .. }))
@@ -412,12 +528,18 @@ async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LandOutcome {
+    NeedsRepair(String),
     Landed { status: VerifyStatus, detail: Option<String>, sesno_seen: Option<u32> },
     Skipped { reason: String },
     Retry { status: VerifyStatus, error: String, sesno_seen: Option<u32> },
 }
 
-pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep: usize) -> LandOutcome {
+pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, _backup_keep: usize) -> LandOutcome {
+    if !context.activation.is_empty() && !context.store.authorized(&row.id, &context.activation) {
+        return LandOutcome::Skipped {
+            reason: "inactive_membership".into(),
+        };
+    }
     let indexed = context.files.path_of(&row.file_name);
     let (path, is_new_file) = match (indexed, row.target_path.as_deref()) {
         (Some(path), _) => (path, false),
@@ -517,12 +639,15 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
                     .ok()
                     .and_then(Result::ok);
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
-                    if let Some(dbnum) = dbnum {
-                        context.store.upsert_watermark(dbnum, row.file_name.clone(), local).await;
-                        context.manifest.note_held_changed();
-                    }
+                    context.manifest.note_held_changed();
                     if context.config.readonly_copies {
-                        set_readonly(&path, true);
+                        if !set_readonly(&path, true) {
+                            return LandOutcome::Retry {
+                                status: VerifyStatus::CloneFailed,
+                                error: "副本只读保护失败".into(),
+                                sesno_seen: Some(local),
+                            };
+                        }
                     }
                     return LandOutcome::Skipped {
                         reason: format!("already_current: 本地 sesno={local} 且 hash 一致，无需下载"),
@@ -590,45 +715,77 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
     let swap_path = path.clone();
     let swap_incoming = incoming.clone();
     let swap_now = context.clock.now_utc();
-    let swapped =
-        tokio::task::spawn_blocking(move || swap_in_place(&swap_path, &swap_incoming, backup_keep, swap_now))
-            .await;
-    match swapped {
-        Ok(Ok(backup)) => {
-            if let Some(backup) = backup {
-                log::info!("MQTT 收包 {} 旧版本已备份到 {}", row.file_name, backup.display());
-            }
-        }
-        Ok(Err(error)) => {
-            let _ = tokio::fs::remove_file(&incoming).await;
-            return LandOutcome::Retry {
-                status: VerifyStatus::CloneFailed,
-                error: format!("swap_failed: {error}（文件可能正被 E3D 打开，稍后重试）"),
-                sesno_seen: verdict.sesno_seen,
-            };
-        }
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&incoming).await;
-            return LandOutcome::Retry {
-                status: VerifyStatus::CloneFailed,
-                error: format!("swap task panicked: {error}"),
-                sesno_seen: verdict.sesno_seen,
-            };
-        }
+    let swap_guard = super::landing::begin_swap(&path).await;
+    if !context.activation.is_empty() && !context.store.authorized(&row.id, &context.activation) {
+        let _ = tokio::fs::remove_file(&incoming).await;
+        return LandOutcome::Skipped {
+            reason: "inactive_membership".into(),
+        };
     }
-
+    if path.is_symlink()
+        || incoming.is_symlink()
+        || context
+            .files
+            .dbnum_of(&path)
+            .or(row.dbnum)
+            .is_none_or(|n| context.config.location_dbs.contains(&n))
+    {
+        return LandOutcome::Skipped {
+            reason: "无法确认外库身份".into(),
+        };
+    }
+    let previous = path
+        .exists()
+        .then(|| backup_path(&path, verify::latest_sesno_of(&path), swap_now));
+    let hash = match row
+        .declared_hash
+        .clone()
+        .filter(|h| !h.is_empty())
+        .or_else(|| verify::blake2b512_file_hex(&incoming).ok())
+    {
+        Some(v) => v,
+        None => {
+            return LandOutcome::Retry {
+                status: VerifyStatus::CloneFailed,
+                error: "无法核对换入文件".into(),
+                sesno_seen: None,
+            };
+        }
+    };
+    let Some(sn) = verdict.sesno_seen else {
+        return LandOutcome::Retry {
+            status: VerifyStatus::OpenFailed,
+            error: "缺少已核对的会话".into(),
+            sesno_seen: None,
+        };
+    };
+    if let Err(e) = context.store.journal_swap(
+        &row.id,
+        &context.activation,
+        &path,
+        previous.as_deref(),
+        &hash,
+        sn,
+        swap_now,
+    ) {
+        let _ = tokio::fs::remove_file(&incoming).await;
+        return LandOutcome::Retry {
+            status: VerifyStatus::CloneFailed,
+            error: format!("无法登记换入记录: {e}"),
+            sesno_seen: Some(sn),
+        };
+    }
+    let readonly = context.config.readonly_copies;
+    let swapped = tokio::task::spawn_blocking(move || {
+        let _guard = swap_guard;
+        apply_swap(&swap_path, &swap_incoming, previous.as_deref(), readonly)
+    })
+    .await;
+    if !matches!(swapped, Ok(Ok(()))) {
+        return LandOutcome::NeedsRepair("换入或保护未完成，保留原文件和备份待核对".into());
+    }
     if is_new_file {
         context.files.insert(&row.file_name, &path, row.dbnum);
-        log::info!("MQTT 收包 {} 是本站新文件，已登记到索引: {}", row.file_name, path.display());
-    }
-
-    if context.config.readonly_copies {
-        set_readonly(&path, true);
-    }
-
-    if let (Some(dbnum), Some(sesno_seen)) = (dbnum, verdict.sesno_seen) {
-        context.store.upsert_watermark(dbnum, row.file_name.clone(), sesno_seen).await;
-        context.manifest.note_held_changed();
     }
     match verdict.verify_status {
         VerifyStatus::Ok => log::info!(
@@ -673,28 +830,164 @@ async fn clone_to_incoming(
     transfer.download_to_file(url, seed_opt, incoming, progress).await
 }
 
+async fn recover_swap(context: &RelayContext, row: &InboxRow) -> LandOutcome {
+    let Ok(Some((path, previous, hash, sn))) = context.store.pending_swap(&row.id) else {
+        return LandOutcome::NeedsRepair("无法读取换入记录".into());
+    };
+    let _guard = super::landing::begin_swap(&path).await;
+    if path
+        .file_name()
+        .is_none_or(|n| n != std::ffi::OsStr::new(&row.file_name))
+        || path.is_symlink()
+        || incoming_path(&path).is_symlink()
+        || previous
+            .as_ref()
+            .is_some_and(|b| b.is_symlink() || b.parent() != path.parent())
+    {
+        return LandOutcome::NeedsRepair("换入路径异常，请核对文件".into());
+    }
+    if !context.store.authorized(&row.id, &context.activation)
+        || !context.project_roots.iter().any(|(_, root)| path.starts_with(root))
+        || context
+            .files
+            .dbnum_of(&path)
+            .or(row.dbnum)
+            .is_none_or(|n| context.config.location_dbs.contains(&n))
+    {
+        return LandOutcome::NeedsRepair("换入归属需要核对".into());
+    }
+    let matches = |file: &Path| {
+        verify::latest_sesno_of(file) == Some(sn)
+            && verify::blake2b512_file_hex(file).is_ok_and(|v| v.eq_ignore_ascii_case(&hash))
+    };
+    if !matches(&path) {
+        let incoming = incoming_path(&path);
+        if matches(&incoming) && (previous.as_ref().is_some_and(|b| !b.exists()) || !path.exists()) {
+            if apply_swap(&path, &incoming, previous.as_deref(), context.config.readonly_copies).is_err() {
+                return LandOutcome::NeedsRepair("换入重试失败，保留现场".into());
+            }
+        } else {
+            if !path.exists()
+                && let Some(b) = previous.as_ref()
+                && b.is_file()
+            {
+                if std::fs::rename(b, &path).is_err() {
+                    return LandOutcome::NeedsRepair("备份恢复失败，请核对文件".into());
+                }
+            }
+            return LandOutcome::NeedsRepair("副本与换入记录不一致，请核对文件".into());
+        }
+    }
+    if context.config.readonly_copies && !set_readonly(&path, true) {
+        return LandOutcome::NeedsRepair("副本只读保护失败".into());
+    }
+    context.files.insert(&row.file_name, &path, row.dbnum);
+    LandOutcome::Landed {
+        status: VerifyStatus::Ok,
+        detail: Some("已核对换入文件并恢复结算".into()),
+        sesno_seen: Some(sn),
+    }
+}
+
+fn apply_swap(path: &Path, incoming: &Path, previous: Option<&Path>, readonly: bool) -> std::io::Result<()> {
+    let _window = super::landing::WindowGuard::open(path);
+    if readonly && incoming.is_file() && !set_readonly(incoming, true) {
+        return Err(std::io::Error::other("无法预设只读属性"));
+    }
+    if path.exists() {
+        let backup = previous.ok_or_else(|| std::io::Error::other("目标文件在换入前发生变化"))?;
+        if backup.exists() {
+            return Err(std::io::Error::other("禁止覆盖已有备份"));
+        }
+        std::fs::rename(path, backup)?;
+    }
+    if let Err(err) = std::fs::rename(incoming, path) {
+        if let Some(b) = previous
+            && b.exists()
+        {
+            std::fs::rename(b, path)?;
+        }
+        return Err(err);
+    }
+    if readonly && !set_readonly(path, true) {
+        return Err(std::io::Error::other("副本只读保护失败"));
+    }
+    Ok(())
+}
+
+fn prune_ordered(store: &RelayStore, path: &Path, keep: usize) {
+    let Ok(ordered) = store.backup_order(path) else { return };
+    let Some(dir) = path.parent() else { return };
+    let prefix = format!("{}.bak.", path.file_name().unwrap_or_default().to_string_lossy());
+    let mut files = vec![];
+    for old in ordered {
+        if old.parent() != Some(dir)
+            || !old
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        {
+            continue;
+        }
+        if old.is_file() {
+            files.push(old);
+        } else {
+            store.forget_backup(&old);
+        }
+    }
+    let mut legacy = vec![];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix)
+                && !files.contains(&e.path())
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                legacy.push(e.path());
+            }
+        }
+    }
+    legacy.sort_by_key(|p| std::cmp::Reverse(verify::latest_sesno_of(p)));
+    files.extend(legacy);
+    for old in files.into_iter().skip(keep) {
+        if old.is_symlink() {
+            continue;
+        }
+        if old.is_file() {
+            #[cfg(windows)]
+            set_readonly(&old, false);
+            if std::fs::remove_file(&old).is_err() {
+                log::warn!("协同旧备份清理失败");
+                continue;
+            }
+        }
+        store.forget_backup(&old);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn swap_in_place(
     path: &Path,
     incoming: &Path,
     keep: usize,
     now: DateTime<Utc>,
 ) -> std::io::Result<Option<PathBuf>> {
-    let _window = super::landing::WindowGuard::open(path);
-    let backup = if path.exists() {
-        let old_sesno = verify::latest_sesno_of(path);
-        let backup = backup_path(path, old_sesno, now);
-        std::fs::rename(path, &backup)?;
-        Some(backup)
-    } else {
-        None
-    };
-    if let Err(error) = std::fs::rename(incoming, path) {
-        if let Some(backup) = &backup {
-            let _ = std::fs::rename(backup, path);
-        }
-        return Err(error);
+    let backup = path
+        .exists()
+        .then(|| backup_path(path, verify::latest_sesno_of(path), now));
+    apply_swap(path, incoming, backup.as_deref(), false)?;
+    let store = RelayStore::in_memory().unwrap();
+    if let Some(b) = &backup {
+        store
+            .test_with_rw(|db| {
+                db.execute(
+                    "INSERT INTO relay_backup_order(path,target) VALUES(?1,?2)",
+                    rusqlite::params![b.to_string_lossy(), path.to_string_lossy()],
+                )
+            })
+            .unwrap();
     }
-    prune_backups(path, keep);
+    prune_ordered(&store, path, keep);
     Ok(backup)
 }
 
@@ -705,51 +998,27 @@ fn backup_path(path: &Path, sesno: Option<u32>, now: DateTime<Utc>) -> PathBuf {
         None => path.with_file_name(format!("{base}.bak.{}", now.timestamp())),
     };
     if candidate.exists() {
-        path.with_file_name(format!("{base}.bak.{}", now.timestamp_millis()))
+        path.with_file_name(format!(
+            "{base}.bak.{}.{}",
+            now.timestamp_millis(),
+            uuid::Uuid::new_v4()
+        ))
     } else {
         candidate
     }
 }
 
-pub(crate) fn prune_backups(path: &Path, keep: usize) {
-    let Some(dir) = path.parent() else { return };
-    let Some(base) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
-        return;
+pub(crate) fn set_readonly(path: &Path, readonly: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
     };
-    let prefix = format!("{base}.bak.");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .filter_map(|entry| {
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, entry.path()))
-        })
-        .collect();
-    backups.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, stale) in backups.into_iter().skip(keep) {
-        set_readonly(&stale, false);
-        if let Err(error) = std::fs::remove_file(&stale) {
-            log::debug!("relay: 删旧备份 {} 失败: {error}", stale.display());
-        }
-    }
-}
-
-pub(crate) fn set_readonly(path: &Path, readonly: bool) {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
-    };
-    let mut permissions = metadata.permissions();
-    if permissions.readonly() == readonly {
-        return;
+    let mut perm = meta.permissions();
+    if perm.readonly() == readonly {
+        return true;
     }
     #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(readonly);
-    if let Err(error) = std::fs::set_permissions(path, permissions) {
-        log::debug!("relay: 设置 {} 只读={readonly} 失败: {error}", path.display());
-    }
+    perm.set_readonly(readonly);
+    std::fs::set_permissions(path, perm).is_ok() && is_readonly(path) == readonly
 }
 
 pub(crate) fn is_readonly(path: &Path) -> bool {
@@ -889,8 +1158,6 @@ pub(crate) async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) 
                 &sync_message.file_server_host,
                 "sync_on_own_location",
             );
-        } else if !ours_host.is_empty() {
-            context.conflicts.clear_duplicate_location(&sync_message.location);
         }
         return;
     }
@@ -937,18 +1204,33 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
     if !topic_location.is_empty() && !same_ident(topic_location, &manifest.location) {
         log::warn!("relay-manifest 主题 {topic} 与清单 location={} 不一致，按清单内容记录", manifest.location);
     }
-    let group_bad = (!topic_group.is_empty() && !same_ident(topic_group, &context.config.group_id))
-        || !same_ident(&manifest.group_id, &context.config.group_id);
+    let rejected = protocol::verify_inbound_envelope(
+        payload,
+        Some(topic_group),
+        &manifest.group_id,
+        &context.config.group_id,
+        context.config.shared_secret_opt(),
+        context.config.require_signature,
+    );
     let own_echo = same_ident(&manifest.location, &context.config.location);
+    if let Some(reason) = rejected {
+        if !own_echo {
+            store_peer_at(
+                context.paths.sqlite.clone(),
+                &context.conflicts,
+                &manifest,
+                payload,
+                Some(&reason),
+                context.clock.now_utc(),
+            )
+            .await;
+        }
+        log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
+        return;
+    }
     let our_host = context.config.archives_url();
     let self_host = same_host(&manifest.file_server_host, &our_host);
-    let sig_rejected = match protocol::verify_bytes(payload, context.config.shared_secret_opt()) {
-        SignatureVerdict::Valid | SignatureVerdict::NotRequired => None,
-        SignatureVerdict::Missing if !context.config.require_signature => None,
-        SignatureVerdict::Missing => Some("rejected: 清单未签名而本站要求签名".to_string()),
-        SignatureVerdict::Mismatch => Some("rejected: 清单签名校验不通过".to_string()),
-    };
-    if self_host && !own_echo && sig_rejected.is_none() {
+    if self_host && !own_echo {
         if forget_stored_self_at(context.paths.sqlite.clone(), &manifest.location, &our_host).await {
             context.conflicts.clear_dbnums_overlap(&manifest.location);
         }
@@ -957,49 +1239,53 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
         return;
     }
     if own_echo && hosts_differ(&manifest.file_server_host, &our_host) {
+        // 重连可能按任意顺序收到旧保留主题和已更名站点的新清单。
+        let store = context.store.clone();
+        let host = manifest.file_server_host.clone();
+        let group = manifest.group_id.clone();
+        let location = manifest.location.clone();
+        let ts = DateTime::parse_from_rfc3339(&manifest.generated_at).ok();
+        let newer = tokio::task::spawn_blocking(move || {
+            store.list_peers_ro().unwrap_or_default().iter().any(|p| {
+                p.outcome == "ok" && serde_json::from_str::<Manifest>(&p.manifest).is_ok_and(|m| {
+                    same_ident(&m.group_id, &group) && !same_ident(&m.location, &location)
+                        && same_host(&m.file_server_host, &host)
+                        && ts.is_some() && DateTime::parse_from_rfc3339(&m.generated_at).ok() > ts
+                })
+            })
+        }).await.unwrap_or(false);
+        if newer { return; }
         context.conflicts.record_duplicate_location(
             &manifest.location,
             &our_host,
             &manifest.file_server_host,
             "manifest_on_own_topic",
         );
-    } else if own_echo && self_host && !group_bad && sig_rejected.is_none() {
-        context.conflicts.clear_duplicate_location(&manifest.location);
     }
-    if own_echo && !group_bad {
+    if own_echo {
         return;
     }
-    let rejected = match (group_bad, sig_rejected) {
-        (false, reason) => reason,
-        (true, None) => Some("rejected: group_mismatch".to_string()),
-        (true, Some(reason)) => Some(format!("{reason}; group_mismatch")),
-    };
-    if !own_echo {
-        let overlap: Vec<u32> = manifest
-            .location_dbs
-            .iter()
-            .copied()
-            .filter(|db| context.config.location_dbs.contains(db))
-            .collect();
-        if overlap.is_empty() {
-            context.conflicts.clear_dbnums_overlap(&manifest.location);
-        } else {
-            context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
-        }
+    context.conflicts.peer_renamed(&context.config.location, &manifest.file_server_host);
+    let overlap: Vec<u32> = manifest
+        .location_dbs
+        .iter()
+        .copied()
+        .filter(|db| context.config.location_dbs.contains(db))
+        .collect();
+    if overlap.is_empty() {
+        context.conflicts.clear_dbnums_overlap(&manifest.location);
+    } else {
+        context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
     }
     store_peer_at(
         context.paths.sqlite.clone(),
         &context.conflicts,
         &manifest,
         payload,
-        rejected.as_deref(),
+        None,
         context.clock.now_utc(),
     )
     .await;
-    if let Some(reason) = rejected {
-        log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
-        return;
-    }
     let queued = reconcile(context, &manifest).await;
     if queued > 0 {
         log::info!("relay-manifest 来自 {} 的清单对账：{queued} 个文件入收件箱", manifest.location);
@@ -1044,7 +1330,8 @@ async fn store_peer_at(
         let prev = store
             .upsert_peer(&location, &text, outcome, detail.as_deref(), now)
             .map_err(|e| e.to_string())?;
-        if let Some(body) = prev
+        if outcome == "ok"
+            && let Some(body) = prev
             && let Ok(previous) = serde_json::from_str::<Manifest>(&body)
             && hosts_differ(&previous.file_server_host, &incoming_host)
         {
@@ -1100,7 +1387,8 @@ pub(crate) fn plan_reconcile(
     roots: &[(String, PathBuf)],
     local: &BTreeMap<String, LocalCopy>,
 ) -> Vec<InboxItem> {
-    let msg_id = format!("{}{}:{}", MANIFEST_MSG_PREFIX, manifest.location, manifest.generated_at);
+    // 同一个时钟刻度可以生成多份清单。区分升版和同会话修复，重复投递仍然幂等。
+    let manifest_id = format!("{}{}:{}", MANIFEST_MSG_PREFIX, manifest.location, manifest.generated_at);
     let mut items = Vec::new();
     for entry in &manifest.owned {
         if own_dbs.contains(&entry.dbnum) {
@@ -1111,10 +1399,10 @@ pub(crate) fn plan_reconcile(
         {
             let needs_repair = match local.get(&entry.file_name) {
                 Some(copy) if !copy.present => true,
-                Some(copy) if *have == entry.sesno => copy
+                Some(copy) if *have == entry.sesno && !entry.hash.trim().is_empty() => copy
                     .hash
                     .as_deref()
-                    .is_some_and(|hash| !hash.eq_ignore_ascii_case(entry.hash.trim())),
+                    .is_some_and(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case(entry.hash.trim())),
                 _ => false,
             };
             if !needs_repair {
@@ -1134,7 +1422,7 @@ pub(crate) fn plan_reconcile(
             }
         };
         items.push(InboxItem {
-            msg_id: msg_id.clone(),
+            msg_id: format!("{manifest_id}:{}:{}", entry.sesno, entry.hash.trim().to_ascii_lowercase()),
             location: manifest.location.clone(),
             file_name: entry.file_name.clone(),
             dbnum: Some(entry.dbnum),
@@ -1149,7 +1437,8 @@ pub(crate) fn plan_reconcile(
 }
 
 pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
-    if !same_ident(&manifest.group_id, &context.config.group_id)
+    if !context.config.project_matches(&manifest.project_code)
+        || !same_ident(&manifest.group_id, &context.config.group_id)
         || same_ident(&manifest.location, &context.config.location)
     {
         return 0;
@@ -1177,6 +1466,14 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             .await
             .unwrap_or_default()
     };
+    if context
+        .store
+        .reconcile_sessions(&context.activation, manifest, context.clock.now_utc())
+        .is_err()
+    {
+        log::warn!("无法核对历史收件，等待下一次清单");
+        return 0;
+    }
     let items = plan_reconcile(manifest, &own_dbs, &watermarks, &indexed, roots, &local);
     if context.config.readonly_copies {
         protect_current_copies(manifest, &indexed, &local, &items);
@@ -1195,7 +1492,7 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             );
         }
     }
-    enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc())
+    enqueue_current(context, items)
         .await
         .iter()
         .filter(|o| matches!(o, EnqueueOutcome::Queued { .. } | EnqueueOutcome::Refreshed { .. }))
@@ -1250,7 +1547,17 @@ pub(crate) async fn pull_all(context: &RelayContext) -> (usize, usize) {
         let Ok(manifest) = serde_json::from_str::<Manifest>(&peer.manifest) else {
             continue;
         };
-        if !same_ident(&manifest.group_id, &context.config.group_id) {
+        if !same_ident(&manifest.group_id, &context.config.group_id)
+            || protocol::verify_inbound_envelope(
+                peer.manifest.as_bytes(),
+                None,
+                &manifest.group_id,
+                &context.config.group_id,
+                context.config.shared_secret_opt(),
+                context.config.require_signature,
+            )
+            .is_some()
+        {
             continue;
         }
         considered += 1;
@@ -1445,9 +1752,20 @@ pub(crate) fn peers_snapshot_from(
             }));
             continue;
         };
+        let (outcome, detail) = if same_ident(&manifest.group_id, own_group) {
+            (peer.outcome.clone(), peer.detail.clone())
+        } else {
+            let detail = match peer.detail.as_deref() {
+                Some(text) if text.contains("group_mismatch") => text.to_string(),
+                Some(text) => format!("{text}; group_mismatch"),
+                None => "rejected: group_mismatch".to_string(),
+            };
+            ("rejected".to_string(), Some(detail))
+        };
         let held: BTreeMap<u32, u32> = manifest.held.iter().map(|h| (h.dbnum, h.sesno)).collect();
         let lag: Vec<LagEntry> = own_dbs
             .iter()
+            .filter(|_| outcome == "ok")
             .map(|&dbnum| {
                 let mine = own_watermarks.get(&dbnum).copied();
                 let theirs = held.get(&dbnum).copied();
@@ -1466,30 +1784,20 @@ pub(crate) fn peers_snapshot_from(
             })
             .collect();
         let overlap: Vec<u32> = manifest.location_dbs.iter().copied().filter(|d| own_set.contains(d)).collect();
-        if same_ident(&manifest.location, own_location) {
+        if outcome == "ok" && same_ident(&manifest.location, own_location) {
             warnings.push(ConflictWarning {
                 kind: "duplicate_location".into(),
                 location: manifest.location.clone(),
                 dbnums: Vec::new(),
             });
         }
-        if !overlap.is_empty() {
+        if outcome == "ok" && !overlap.is_empty() {
             warnings.push(ConflictWarning {
                 kind: "dbnums_overlap".into(),
                 location: manifest.location.clone(),
                 dbnums: overlap,
             });
         }
-        let (outcome, detail) = if same_ident(&manifest.group_id, own_group) {
-            (peer.outcome.clone(), peer.detail.clone())
-        } else {
-            let detail = match peer.detail.as_deref() {
-                Some(text) if text.contains("group_mismatch") => text.to_string(),
-                Some(text) => format!("{text}; group_mismatch"),
-                None => "rejected: group_mismatch".to_string(),
-            };
-            ("rejected".to_string(), Some(detail))
-        };
         let behind_count = lag
             .iter()
             .filter(|l| matches!(l.status, PeerLagStatus::Behind | PeerLagStatus::NeverReceived))
@@ -1695,7 +2003,14 @@ mod tests {
         let retried = store.claim_next_inbox(ts(6)).unwrap().unwrap();
         assert_eq!(retried.attempts, 0);
         store
-            .settle_inbox_and_ledger(&id, &[], &InboxSettlement::Complete { status: "ok" }, ts(7))
+            .settle_inbox_and_ledger(
+                &id,
+                &[],
+                &InboxSettlement::Complete { status: "ok" },
+                ts(7),
+                None,
+                ts(7),
+            )
             .unwrap();
         let counts = store.inbox_counts_ro().unwrap();
         assert_eq!((counts.pending, counts.running, counts.done), (0, 0, 1));
@@ -1717,7 +2032,14 @@ mod tests {
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(1)).unwrap(), (1, 0));
         assert_eq!(store.claim_next_inbox(ts(1)).unwrap().map(|r| r.id), Some(id.clone()));
         store
-            .settle_inbox_and_ledger(&id, &[], &InboxSettlement::Complete { status: "ok" }, ts(2))
+            .settle_inbox_and_ledger(
+                &id,
+                &[],
+                &InboxSettlement::Complete { status: "ok" },
+                ts(2),
+                None,
+                ts(2),
+            )
             .unwrap();
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(3)).unwrap(), (0, 0));
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(8 * 86_400)).unwrap(), (0, 1));
@@ -1872,6 +2194,13 @@ mod tests {
         let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
         let context = RelayContext::for_test(config, RelayPaths::under(dir.path().join("relay")), vec![("SCB".into(), root_dir)]);
         let row = InboxRow {
+            started_at: None,
+            finished_at: None,
+            settled_at: None,
+            settle_attempts: 0,
+            group_id: None,
+            receiver: None,
+            project_code: None,
             id: "id-1".into(),
             msg_id: "manifest:site-b:t".into(),
             location: "site-b".into(),
@@ -1997,6 +2326,13 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/scb6000_0001.s113.cba");
         let tracker = ActivityTracker::default();
         let row = InboxRow {
+            started_at: None,
+            finished_at: None,
+            settled_at: None,
+            settle_attempts: 0,
+            group_id: None,
+            receiver: None,
+            project_code: None,
             id: "sc3-progress".into(),
             msg_id: "m-sc3".into(),
             location: "yi-scb".into(),
@@ -2115,6 +2451,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_manifests_are_diagnostics_not_new_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        RelayStore::new(&paths.sqlite).ensure_schema_blocking().unwrap();
+        let mut config = RelayConfig::for_test("scb-main", "site-b");
+        config.location_dbs = vec![6001];
+        config.shared_secret.clear();
+        config.require_signature = false;
+        let context = RelayContext::for_test(Arc::new(config), paths.clone(), Vec::new());
+        let mut m = manifest();
+        m.group_id = "other".into();
+        m.owned.clear();
+        let wire = serde_json::to_vec(&m).unwrap();
+        handle_incoming_manifest(&context, "Sync/E3d/other/manifest/site-a", &wire).await;
+        let peers = load_peers_at(paths.sqlite.clone()).await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].outcome, "rejected");
+        assert_eq!(pull_all(&context).await, (0, 0));
+        assert!(context.conflicts.as_warnings().is_empty(), "拒收清单改变了实时冲突");
+        let view = peers_snapshot_from(
+            "scb-main", "site-b", &[6001], &BTreeMap::new(), &peers, 300, true, Utc::now(),
+        );
+        assert!(view.warnings.is_empty(), "重新读取拒收清单产生了冲突");
+    }
+
+    #[tokio::test]
+    async fn rejection_cannot_clear_a_live_overlap_or_invent_a_host_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        RelayStore::new(&paths.sqlite).ensure_schema_blocking().unwrap();
+        let mut config = RelayConfig::for_test("scb-main", "site-b");
+        config.location_dbs = vec![6001];
+        config.shared_secret.clear();
+        config.require_signature = false;
+        let context = RelayContext::for_test(Arc::new(config), paths.clone(), Vec::new());
+        let mut m = manifest();
+        m.owned.clear();
+        let topic = "Sync/E3d/scb-main/manifest/site-a";
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        assert_eq!(context.conflicts.as_warnings().len(), 1);
+        let host = m.file_server_host.clone();
+        m.group_id = "other".into();
+        m.location_dbs.clear();
+        m.file_server_host = context.config.archives_url();
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        let warnings = context.conflicts.as_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, "dbnums_overlap");
+        assert_eq!(pull_all(&context).await, (0, 0));
+        m.group_id = "scb-main".into();
+        m.file_server_host = host;
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        assert!(context.conflicts.as_warnings().is_empty());
+    }
+
+    #[test]
+    fn snapshot_rechecks_group_before_deriving_warnings() {
+        let m = manifest();
+        let peer = StoredPeer {
+            location: m.location.clone(),
+            manifest: serde_json::to_string(&m).unwrap(),
+            outcome: "ok".into(),
+            detail: None,
+            received_at: m.generated_at.clone(),
+        };
+        let view = peers_snapshot_from(
+            "new-group", &m.location, &[6001], &BTreeMap::new(), &[peer], 300, true, Utc::now(),
+        );
+        assert!(view.warnings.is_empty(), "其他组不能声明本组重名或自有库冲突");
+        assert_eq!(serde_json::to_value(view).unwrap()["items"][0]["outcome"], "rejected");
+    }
+
+    #[tokio::test]
     async fn changed_location_does_not_keep_a_stale_duplicate_warning() {
         let dir = tempfile::tempdir().unwrap();
         let relay_paths = RelayPaths::under(dir.path().join("relay"));
@@ -2153,10 +2564,12 @@ mod tests {
         assert!(warns("dbnums_overlap", "stkp"));
         handle_incoming_manifest(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
         assert!(!warns("dbnums_overlap", "stkp"));
-        handle_incoming_manifest(&context, &topic("stkb"), &wire("stkb", peer_host, &[6002])).await;
-        assert!(warns("duplicate_location", "stkb"));
+        handle_incoming_manifest(&context, &topic("STKB"), &wire("STKB", peer_host, &[6002])).await;
+        assert!(warns("duplicate_location", "STKB"));
         handle_incoming_manifest(&context, &topic("stkb"), &wire("stkb", &our_host, &[6003])).await;
-        assert!(!warns("duplicate_location", "stkb"));
+        assert!(warns("duplicate_location", "STKB"), "本站回声不能证明对端已更名");
+        handle_incoming_manifest(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
+        assert!(conflicts.as_warnings().is_empty());
     }
 
     #[test]

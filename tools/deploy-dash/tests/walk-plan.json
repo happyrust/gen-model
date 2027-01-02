@@ -322,7 +322,7 @@
         "main/w08-upgraded.png": "同 w05-upgrade-modal（26109 像素，2.015%）",
         "main/w09-rolled-back.png": "同 w05-upgrade-modal（26517 像素，2.046%）",
         "main/w10-jobs.png": "顶栏新页签及 Temp\\rc-walk-root 任务输出路径，不同 21045 像素（1.624%）",
-        "main/w11-config.png": "顶栏新页签、上游普华/MySQL设置字段与端口 18697，不同 21416 像素（1.652%）",
+        "main/w11-config.png": "顶栏新页签、上游布置平台/MySQL设置字段与端口 18697，不同 21416 像素（1.652%）",
         "main/w12-dbnums.png": "顶栏新页签及时刻不同 23508 像素（1.814%）",
         "main/w12b-rooms.png": "同 w12-dbnums（23064 像素，1.780%）",
         "main/w13-site-modal.png": "底层顶栏新页签与 #rule-check-card，不同 27042 像素（2.087%）",
@@ -334,7 +334,7 @@
         "main/w17-site-confirm.png": "底层顶栏新页签与端口 18697，不同 28833 像素（2.225%）",
         "main/w18-site-done.png": "底层顶栏新页签与时刻，不同 31197 像素（2.407%）",
         "main/w19-two-sites.png": "同 M6 登记之启动任务时机差与 #rule-check-card（348863 像素，26.918%）",
-        "main/w19b-site2-config.png": "顶栏新页签、上游普华/MySQL字段与端口 18697，不同 21586 像素（1.666%）",
+        "main/w19b-site2-config.png": "顶栏新页签、上游布置平台/MySQL字段与端口 18697，不同 21586 像素（1.666%）",
         "main/w19c-back-default.png": "顶栏新页签与侧栏悬停提示差异，不同 53981 像素（4.165%）",
         "main/w20-picked-v2.png": "同 w05-upgrade-modal（26464 像素，2.042%）",
         "main/w21-upgraded-v2.png": "同 w05-upgrade-modal（26014 像素，2.007%）",
@@ -342,7 +342,7 @@
         "main/w23-rolled-back.png": "同 w05-upgrade-modal（26063 像素，2.011%）",
         "main/w24-jobs-after.png": "顶栏新页签及 Temp\\rc-walk-root 任务输出路径，不同 21073 像素（1.626%）",
         "main/w25-site2-upgrade-off.png": "顶栏新页签、#rule-check-card 与 ADR-108，不同 141312 像素（10.904%）",
-        "settings/c02-confirm-save.png": "上游普华/MySQL设置区增高使遮罩背景不同 638 像素（0.714%）",
+        "settings/c02-confirm-save.png": "上游布置平台/MySQL设置区增高使遮罩背景不同 638 像素（0.714%）",
         "settings/c03-confirm-redeploy.png": "同 c02-confirm-save（638 像素，0.714%）",
         "servers/v06-import-preview.png": "隔离走查端口 18697 替换基线 18691，预览地址不同 2853 像素（0.917%）",
         "collab/c03-list-two.png": "顶栏新增 3 枚页签使截顶区不同 15954 像素（1.513%）",
@@ -359,7 +359,7 @@
         "overview/o12-queue-incident.txt": "同 o08-queue.txt（上游 ADR-098 #q-mode 与 #q-names）",
         "overview/o13-incident.txt": "同 o03-services.txt（上游 ADR-108 span.st-why）",
         "overview/o15-queue-stopped.txt": "同 o08-queue.txt（上游 ADR-098 #q-mode 与 #q-names）",
-        "settings/c01-config.txt": "上游 origin/refactor 新增 rs-server 普华接口与 MySQL 业务库配置字段"
+        "settings/c01-config.txt": "上游 origin/refactor 新增 rs-server 布置平台接口与 MySQL 业务库配置字段"
       }
     }
   }

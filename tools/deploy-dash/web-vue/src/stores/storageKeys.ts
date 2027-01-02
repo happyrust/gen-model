@@ -5,6 +5,8 @@
 export const TOKEN_KEY = 'aios_agent_token';
 /** 上次登录本页所在那台服务器用的账号名 */
 export const USERNAME_KEY = 'aios_agent_username';
+/** 部署向导按目标与工程隔离，只存进度、库号和任务标识。 */
+export const GUIDE_PREFIX = 'aios_deploy_guide:';
 /** 主题：dark 或 light */
 export const THEME_KEY = 'aios_dash_theme';
 /** 已保存的另外几台服务器：JSON 数组，每项 { base, token, name, note }，刚改过的那一项还带 username */

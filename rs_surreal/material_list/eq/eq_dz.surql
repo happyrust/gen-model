@@ -1,6 +1,7 @@
 -- 设备清单
 remove function fn::eq_dz;
 DEFINE FUNCTION fn::eq_dz($refnos: array<record>) {
+    fn::require_room_reference();
     return select
         fn::pe_to_refno(refno) as id,
         fn::default_name(id) as name, // 设备位号

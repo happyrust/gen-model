@@ -202,6 +202,29 @@ fn group_body(rev: u64, expect: Option<u64>) -> String {
     )
 }
 
+async fn plan_for(addr: SocketAddr, kind: &str, actions: &[&str]) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let config = get(addr, "/v1/collab/config").await.json::<Value>();
+    let old = get(addr, "/v1/collab/group").await.json::<Value>()["group"].clone();
+    let mut target = old.clone();
+    if kind == "create" {
+        target = serde_json::from_str::<Value>(&group_body(1,None)).unwrap()["group"].clone();
+        target["project_code"] = json!("1516");
+        target["members"][0]["site"] = config["site"].clone();
+        target["members"][0]["advertise_base"] = serde_json::from_str::<Value>(&member_body(false)).unwrap()["advertise_base"].clone();
+    } else if kind == "dissolve" { target = Value::Null; }
+    json!({"site":config["site"],"project_code":"1516","group_id":"scb-main","location":"site-a","kind":kind,"actions":actions,
+        "expected":{"group":old,"write_guard":config["data"]["write_guard"]},"target":target,
+        "confirm":if kind=="dissolve" {Some("scb-main")}else{None}})
+}
+
+async fn manage(addr: SocketAddr, op: &str, plan: &serde_json::Value, phase: &str, step: &str) -> Resp {
+    use serde_json::{Value,json};
+    let input = if step == "config" {serde_json::from_str::<Value>(&member_body(false)).unwrap()}else{Value::Null};
+    let body = json!({"operation_id":op,"plan":plan,"phase":phase,"action":step,"input":input});
+    call(addr, "POST", "/v1/collab/management", Some(&body.to_string())).await
+}
+
 fn assert_no_sentinel(root: &PathBuf) {
     let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap_or_default();
     let log = std::fs::read_to_string(root.join("logs").join("gui").join("agent.log")).unwrap_or_default();
@@ -215,6 +238,7 @@ async fn info_reports_collab_and_sites_carry_the_project_code() {
     let h = start_mock(&root).await;
     let addr = h.local_addr();
     let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_MANAGEMENT));
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB), "{:?}", info.caps);
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_ACTIVITY), "{:?}", info.caps);
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_EVENTS), "{:?}", info.caps);
@@ -242,23 +266,44 @@ async fn mock_answers_the_collab_routes_and_keeps_secrets_out_of_audit() {
     assert_eq!(checked.json::<serde_json::Value>()["data"]["saved"], false);
     assert!(!checked.body.contains(SENTINEL_PW) && !checked.body.contains(SENTINEL_SECRET), "{}", checked.body);
 
-    let saved = call(addr, "PUT", "/v1/collab/config", Some(&member_body(false))).await;
+    for (method, path) in [("PUT", "config"), ("DELETE", "config"), ("PUT", "group"), ("DELETE", "group"), ("POST", "activate"), ("POST", "stop")] {
+        let rejected = call(addr, method, &format!("/v1/collab/{path}"), Some(&member_body(false))).await;
+        assert_eq!(rejected.status, 428, "{path}");
+    }
+    let plan = plan_for(addr, "create", &["config", "group", "activate"]).await;
+    let op = "0123456789abcdef0123456789abcdef";
+    assert_eq!(manage(addr, op, &plan, "prepare", "").await.status, 200);
+    assert_eq!(manage(addr, op, &plan, "apply", "activate").await.status, 409);
+    assert_eq!(manage(addr, op, &plan, "verify", "").await.status, 200);
+    assert_eq!(manage(addr, "1123456789abcdef0123456789abcdef", &plan, "prepare", "").await.status, 409);
+    let saved = manage(addr, op, &plan, "apply", "config").await;
     assert_eq!(saved.status, 200, "{}", saved.body);
     assert_eq!(saved.json::<serde_json::Value>()["data"]["saved"], true);
     let cfg = get(addr, "/v1/collab/config").await;
     assert_eq!(cfg.json::<serde_json::Value>()["data"]["config"]["broker"]["password_set"], true);
     assert!(!cfg.body.contains(SENTINEL_PW) && !cfg.body.contains(SENTINEL_SECRET));
-
-    let act = call(addr, "POST", "/v1/collab/activate", Some("{}")).await;
-    assert_eq!(act.status, 200, "{}", act.body);
+    let again = manage(addr, op, &plan, "apply", "config").await;
+    assert_eq!(again.json::<serde_json::Value>()["data"]["replayed"], true);
+    assert_eq!(cfg.body, get(addr, "/v1/collab/config").await.body);
+    for action in ["group", "activate"] {
+        let r = manage(addr, op, &plan, "apply", action).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    assert_eq!(manage(addr, op, &plan, "release", "").await.status, 200);
+    assert_eq!(manage(addr, op, &plan, "apply", "activate").await.status, 409);
     assert_eq!(get(addr, "/v1/collab/status").await.json::<serde_json::Value>()["data"]["publisher"]["state"], "connected");
-    let stopped = call(addr, "POST", "/v1/collab/stop", Some("{}")).await;
-    assert_eq!(stopped.status, 200, "{}", stopped.body);
-    assert!(get(addr, "/v1/collab/status").await.json::<serde_json::Value>()["data"]["publisher"].is_null());
-
-    let push = call(addr, "POST", "/v1/collab/push", Some("{}")).await;
-    assert_eq!((push.status, push.error()), (409, "collab.not_active".into()), "{}", push.body);
-    call(addr, "POST", "/v1/collab/activate", Some("{}")).await;
+    for (id,kind,action) in [("2123456789abcdef0123456789abcdef","stop","stop"), ("3123456789abcdef0123456789abcdef","start","activate")] {
+        let latest = plan_for(addr, kind, &[action]).await;
+        assert_eq!(manage(addr, id, &latest, "prepare", "").await.status, 200);
+        assert_eq!(manage(addr, id, &latest, "apply", action).await.status, 200);
+        assert_eq!(manage(addr, id, &latest, "release", "").await.status, 200);
+        if action == "stop" {
+            let push = call(addr, "POST", "/v1/collab/push", Some("{}")).await;
+            assert_eq!((push.status, push.error()), (409, "collab.not_active".into()), "{}", push.body);
+        }
+    }
+    let receipt = std::fs::read_to_string(root.join("run/gui/collab-operation.json")).unwrap();
+    assert!(!receipt.contains(SENTINEL_PW) && !receipt.contains(SENTINEL_SECRET));
     assert_eq!(call(addr, "POST", "/v1/collab/push", Some("{}")).await.status, 200);
     assert_eq!(call(addr, "POST", "/v1/collab/pull", Some("{}")).await.status, 200);
     let doctor = get(addr, "/v1/collab/doctor?mock=conflict").await;
@@ -282,41 +327,87 @@ async fn group_file_rejects_secrets_and_a_stale_rev() {
     assert_eq!(missing.status, 200, "{}", missing.body);
     assert!(missing.json::<serde_json::Value>()["group"].is_null());
 
-    let put = call(addr, "PUT", "/v1/collab/group", Some(&group_body(1, None))).await;
-    assert_eq!(put.status, 200, "{}", put.body);
-    assert_eq!(put.json::<serde_json::Value>()["group"]["rev"], 1);
-    let again = get(addr, "/v1/collab/group").await;
-    assert_eq!(again.json::<serde_json::Value>()["group"]["members"].as_array().unwrap().len(), 2);
-
-    let stale = call(addr, "PUT", "/v1/collab/group", Some(&group_body(2, Some(9)))).await;
-    assert_eq!((stale.status, stale.error()), (409, "rejected".into()), "{}", stale.body);
-    assert!(stale.json::<proto::ErrorBody>().message.contains('1'), "{}", stale.body);
-    assert_eq!(get(addr, "/v1/collab/group").await.json::<serde_json::Value>()["group"]["rev"], 1);
-
-    let bumped = call(addr, "PUT", "/v1/collab/group", Some(&group_body(2, Some(1)))).await;
-    assert_eq!(bumped.status, 200, "{}", bumped.body);
-    assert_eq!(bumped.json::<serde_json::Value>()["group"]["rev"], 2);
-
-    let with_secret = group_body(3, Some(2)).replace("\"host\":\"broker.example\"", "\"host\":\"broker.example\",\"password\":\"x\"");
-    let secret = call(addr, "PUT", "/v1/collab/group", Some(&with_secret)).await;
-    assert_eq!((secret.status, secret.error()), (400, "bad_request".into()), "{}", secret.body);
-
-    let overlap = group_body(3, Some(2)).replace("[7000]", "[6000]");
-    let bad = call(addr, "PUT", "/v1/collab/group", Some(&overlap)).await;
-    assert_eq!(bad.status, 400, "{}", bad.body);
-    assert!(bad.body.contains("6000"), "{}", bad.body);
-
-    let path = root.join("run").join("gui").join("collab.json");
+    use serde_json::json;
+    let op = "4123456789abcdef0123456789abcdef";
+    let plan = plan_for(addr, "create", &["config","group","activate"]).await;
+    let mut overlap = plan.clone();
+    overlap["target"]["members"][1]["location_dbs"] = json!([6000]);
+    assert_eq!(manage(addr, op, &overlap, "prepare", "").await.status, 400);
+    let mut secret = plan.clone();
+    secret["target"]["broker"]["password"] = json!(SENTINEL_PW);
+    assert_eq!(manage(addr, op, &secret, "prepare", "").await.status, 400);
+    let mut wrong = plan.clone();
+    wrong["site"] = json!("other");
+    assert_eq!(manage(addr, op, &wrong, "prepare", "").await.status, 409);
+    assert_eq!(manage(addr, op, &plan, "prepare", "").await.status, 200);
+    for step in ["config","group","activate"] {
+        assert_eq!(manage(addr, op, &plan, "apply", step).await.status, 200);
+    }
+    assert_eq!(manage(addr, op, &plan, "release", "").await.status, 200);
+    let path = root.join("run/gui/collab.json");
+    let old = plan_for(addr, "dissolve", &["stop","delete-config","delete-group"]).await;
+    let second = "5123456789abcdef0123456789abcdef";
+    assert_eq!(manage(addr, second, &old, "prepare", "").await.status, 200);
+    let original = get(addr,"/v1/collab/config").await.body;
+    for (group, rev) in [("scb-main", 2), ("other", 1)] {
+        let mut changed = old["expected"]["group"].clone();
+        changed["group_id"] = json!(group);
+        changed["rev"] = json!(rev);
+        std::fs::write(&path, changed.to_string()).unwrap();
+        assert_eq!(manage(addr, second, &old, "apply", "stop").await.status, 409);
+        assert_eq!(manage(addr, second, &old, "verify", "").await.status, 409);
+        assert_eq!(get(addr,"/v1/collab/config").await.body, original);
+        assert_eq!(get(addr,"/v1/collab/status").await.json::<serde_json::Value>()["data"]["active"],true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed.to_string());
+    }
+    assert_eq!(manage(addr, second, &old, "release", "").await.status, 200);
+    let mut single = old["expected"]["group"].clone();
+    single["members"].as_array_mut().unwrap().pop();
+    std::fs::write(&path, single.to_string()).unwrap();
+    let mut remove = plan_for(addr,"remove",&["stop","delete-config","delete-group"]).await;
+    remove["target"]["rev"] = json!(2);
+    assert_eq!(manage(addr,"6123456789abcdef0123456789abcdef",&remove,"prepare","").await.error(),"collab.last_member");
     std::fs::write(&path, "{not json").unwrap();
     let broken = get(addr, "/v1/collab/group").await;
-    assert!(broken.json::<serde_json::Value>()["group"].is_null());
-    assert!(broken.json::<serde_json::Value>()["parse_error"].is_string(), "{}", broken.body);
-
+    assert!(broken.json::<serde_json::Value>()["parse_error"].is_string());
     let del = call(addr, "DELETE", "/v1/collab/group", None).await;
-    assert_eq!(del.json::<serde_json::Value>()["removed"], true);
-    assert_eq!(call(addr, "DELETE", "/v1/collab/group", None).await.json::<serde_json::Value>()["removed"], false);
-    assert!(!path.exists());
+    assert_eq!(del.status, 428);
+    assert!(path.exists());
+    assert_no_sentinel(&root);
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_requires_auth_and_rejects_reordered_or_replaced_plans() {
+    use serde_json::{Value, json};
+
+    let root = temp_root("management");
+    let h = start_mock(&root).await;
+    let addr = h.local_addr();
+    for path in ["/v1/collab/management", "/v1/broker/management"] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 401"));
+        assert_eq!(call(addr, "POST", path, Some("{}")).await.status, 428);
+    }
+    let op = "a123456789abcdef0123456789abcdef";
+    let plan = plan_for(addr, "create", &["config", "group", "activate"]).await;
+    assert_eq!(manage(addr, op, &plan, "prepare", "").await.status, 200);
+    let mut changed = plan.clone();
+    changed["target"]["rev"] = json!(2);
+    assert_eq!(manage(addr, op, &changed, "prepare", "").await.status, 409);
+    assert_eq!(manage(addr, op, &plan, "apply", "activate").await.status, 409);
+    let receipt = manage(addr, op, &plan, "receipt", "").await.json::<Value>();
+    assert_eq!(receipt["data"]["completed"], json!([]));
+    assert_eq!(receipt["data"]["reserved"], true);
+    assert_eq!(manage(addr, op, &plan, "release", "").await.status, 200);
+    assert_eq!(manage(addr, op, &plan, "apply", "config").await.status, 409);
+    assert!(get(addr, "/v1/collab/config").await.json::<Value>()["data"]["config"].is_null());
+    assert_no_sentinel(&root);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -329,14 +420,11 @@ async fn forward_maps_success_and_backend_errors_and_does_not_log_secrets() {
     let (h, _script) = start_scripted(&root, port, true).await;
     let addr = h.local_addr();
 
-    let saved_body = member_body(false);
+    let saved_body = member_body(true);
     let routes = [
         ("GET", "/v1/collab/status", None, "GET /api/v1/collab/status "),
         ("GET", "/v1/collab/config", None, "GET /api/v1/collab/config "),
         ("PUT", "/v1/collab/config", Some(saved_body.as_str()), "PUT /api/v1/collab/config "),
-        ("DELETE", "/v1/collab/config", None, "DELETE /api/v1/collab/config "),
-        ("POST", "/v1/collab/activate", Some("{}"), "POST /api/v1/collab/activate "),
-        ("POST", "/v1/collab/stop", Some("{}"), "POST /api/v1/collab/stop "),
         ("GET", "/v1/collab/peers", None, "GET /api/v1/collab/peers "),
         ("GET", "/v1/collab/doctor", None, "GET /api/v1/collab/doctor "),
         ("POST", "/v1/collab/test-broker", Some(r#"{"host":"127.0.0.1"}"#), "POST /api/v1/collab/test-broker "),
@@ -356,7 +444,7 @@ async fn forward_maps_success_and_backend_errors_and_does_not_log_secrets() {
         assert_eq!(env["schema"], 1);
     }
 
-    let detail_body = member_body(false);
+    let detail_body = member_body(true);
     let server = once(&listener, 400, r#"{"code":"collab.invalid_config","message":"端口不对","detail":{"field":"broker.port","reason":"要在 1–65535"}}"#);
     let client = call(addr, "PUT", "/v1/collab/config", Some(&detail_body));
     let (_req, resp) = tokio::join!(server, client);
@@ -370,7 +458,7 @@ async fn forward_maps_success_and_backend_errors_and_does_not_log_secrets() {
     assert!(resp.json::<proto::ErrorBody>().message.contains("后端版本不支持异地协同"));
 
     let server = once(&listener, 404, r#"{"code":"collab.not_configured","message":"还没有"}"#);
-    let client = call(addr, "DELETE", "/v1/collab/config", None);
+    let client = get(addr, "/v1/collab/config");
     let (_req, resp) = tokio::join!(server, client);
     assert_eq!((resp.status, resp.error().as_str()), (404, "collab.not_configured"), "{}", resp.body);
 

@@ -38,8 +38,15 @@ impl Resp {
 }
 
 async fn http_call(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Resp {
+    request_with_pair(addr, method, path, body, None).await
+}
+
+async fn request_with_pair(addr: SocketAddr, method: &str, path: &str, body: Option<&str>, approval: Option<&str>) -> Resp {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nX-Client: TEST\\op\r\n");
+    if let Some(key) = approval {
+        head += &format!("X-Plant-Pair: {key}\r\n");
+    }
     if let Some(b) = body {
         head += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len());
     }
@@ -72,6 +79,10 @@ fn temp_root(tag: &str) -> PathBuf {
 }
 
 struct FakeBackendState {
+    protected: bool,
+    access_status: u16,
+    checked: Vec<u32>,
+    writes: Vec<(String, String)>,
     queue_paused: bool,
     pause_calls: usize,
     resume_calls: usize,
@@ -93,6 +104,7 @@ impl FakeBackendState {
     fn new(queue_paused: bool, db_list: Vec<u32>) -> Self {
         let initialized = db_list.iter().map(|&d| (d, false)).collect();
         Self {
+            protected: false, access_status: 200, checked: Vec::new(), writes: Vec::new(),
             queue_paused,
             pause_calls: 0,
             resume_calls: 0,
@@ -132,7 +144,22 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
                 let path = raw_path.split('?').next().unwrap_or("/");
                 let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
 
+                let auth = req.lines().find_map(|v| v.strip_prefix("Authorization: Bearer ")).unwrap_or("");
+                let deny = {
+                    let mut g = st.lock().unwrap();
+                    if method == "POST" && g.protected {
+                        g.writes.push((path.into(), auth.into()));
+                        !auth.starts_with("fixture.header.for-unit-tests-only-")
+                    } else { false }
+                };
                 let (status, resp_json): (u16, Value) = match (method, path) {
+                    _ if deny => (401, json!({"message":"bad token"})),
+                    ("POST", "/api/v1/site-access/check") => {
+                        let v: Value = serde_json::from_str(body).unwrap();
+                        let mut g = st.lock().unwrap();
+                        g.checked = serde_json::from_value(v["dbnums"].clone()).unwrap();
+                        (g.access_status, json!({"allowed":g.access_status==200}))
+                    }
                     ("GET", "/api/v1/health") => {
                         let g = st.lock().unwrap();
                         let mut bf = serde_json::Map::new();
@@ -161,7 +188,7 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
                                     "name": format!("/SITE-{db}"),
                                     "initialized": init,
                                     "pieces": if init { json!(128) } else { Value::Null },
-                                    "model_verdict": if init { json!("ready") } else { Value::Null },
+                                    "model_verdict": if init { json!("in_sync") } else { Value::Null },
                                 })
                             })
                             .collect();
@@ -192,9 +219,7 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                         }
                         let mut g = st.lock().unwrap();
-                        if !req_proj.is_empty() {
-                            g.execute_projects.push(req_proj);
-                        }
+                        g.execute_projects.push(req_proj);
                         let mut enqueued = Vec::new();
                         let mut blocked = Vec::new();
                         let warnings = g.extra_warnings.clone();
@@ -268,7 +293,9 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
 
 struct LocalInitTestBackend {
     backend_port: u16,
+    data_port: u16,
     queue_paused: bool,
+    project_name: String,
     project_dir: String,
     pending_initial_pause: std::sync::atomic::AtomicBool,
 }
@@ -280,7 +307,7 @@ impl AgentBackend for LocalInitTestBackend {
         let svcs = [
             (SvcName::Database, 5391),
             (SvcName::Backend, port),
-            (SvcName::RsServer, 5393),
+            (SvcName::RsServer, self.data_port),
             (SvcName::Frontend, 5394),
         ]
         .into_iter()
@@ -308,7 +335,7 @@ impl AgentBackend for LocalInitTestBackend {
             name: "TEST".into(),
             root: "D:\\test".into(),
             project: Some(ProjectInfo {
-                name: "TestProj".into(),
+                name: self.project_name.clone(),
                 dir: self.project_dir.clone(),
                 code: "TST".into(),
                 mdb: "ALL".into(),
@@ -349,9 +376,18 @@ async fn start_test_agent_with(
     root: &PathBuf,
     backend_port: u16,
     queue_paused: bool,
+    project_name: &str,
     project_dir: &str,
     pending_initial_pause: bool,
     tuning: InitRunnerTuning,
+) -> AgentHandle {
+    start_with_data(root, backend_port, 5393, queue_paused, project_name, project_dir, pending_initial_pause, tuning).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_with_data(
+    root: &PathBuf, backend_port: u16, data_port: u16, queue_paused: bool,
+    project_name: &str, project_dir: &str, pending_initial_pause: bool, tuning: InitRunnerTuning,
 ) -> AgentHandle {
     let mut cfg = AgentConfig::new(root);
     cfg.listen = "127.0.0.1:0".parse().unwrap();
@@ -362,7 +398,9 @@ async fn start_test_agent_with(
     token::write(&cfg.token_path(), &Token::from_text(TOKEN), false).unwrap();
     let backend = LocalInitTestBackend {
         backend_port,
+        data_port,
         queue_paused,
+        project_name: project_name.into(),
         project_dir: project_dir.to_string(),
         pending_initial_pause: std::sync::atomic::AtomicBool::new(pending_initial_pause),
     };
@@ -378,7 +416,7 @@ async fn start_test_agent_with(
 }
 
 async fn start_test_agent(root: &PathBuf, backend_port: u16, queue_paused: bool, tuning: InitRunnerTuning) -> AgentHandle {
-    start_test_agent_with(root, backend_port, queue_paused, "", false, tuning).await
+    start_test_agent_with(root, backend_port, queue_paused, "TestProj", "", false, tuning).await
 }
 
 async fn wait_job_done(addr: SocketAddr, id: u64) -> proto::JobDetail {
@@ -634,7 +672,7 @@ async fn cancel_stops_remaining_without_enqueuing_and_restores_pause() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty_blockers() {
+async fn review_regressions_project_name_initial_pause_yielded_404_skip_and_empty_blockers() {
     let root = temp_root("review-reg");
     let st = Arc::new(Mutex::new(FakeBackendState::new(false, vec![70, 7009, 7010, 7011, 7012, 7013, 7099])));
     {
@@ -701,7 +739,7 @@ async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty
         stall_threshold: Duration::from_secs(10),
         disconnect_abort: Duration::from_secs(5),
     };
-    let h = start_test_agent_with(&root, backend_port, false, "REAL_PROJECT_DIR", true, tuning).await;
+    let h = start_test_agent_with(&root, backend_port, false, "TestProj", "REAL_PROJECT_DIR", true, tuning).await;
     let addr = h.local_addr();
 
     let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[70,7009,7010,7011,7012,7013,7099]},"confirm":true}"#).await;
@@ -737,10 +775,34 @@ async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty
 
     {
         let g = st.lock().unwrap();
-        assert!(g.execute_projects.iter().all(|p| p == "REAL_PROJECT_DIR"), "H1: 必须使用 project.dir={:?}", g.execute_projects);
+        assert!(!g.execute_projects.is_empty());
+        assert!(g.execute_projects.iter().all(|p| p == "TestProj"), "初始化请求应使用 project.name，实际为 {:?}", g.execute_projects);
         assert_eq!(g.pause_calls, 1, "H2: 接管 pending_initial_pause 后整轮结束须暂停队列 1 次");
     }
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_uses_project_dir_when_project_name_is_blank() {
+    let root = temp_root("project-dir-fallback");
+    let st = Arc::new(Mutex::new(FakeBackendState::new(false, vec![7100])));
+    st.lock().unwrap().tasks.insert("task-7100".into(), VecDeque::from([json!({ "state": "succeeded" })]));
+    let backend_port = spawn_fake_backend(st.clone()).await;
+    let tuning = InitRunnerTuning {
+        poll_interval: Duration::from_millis(15),
+        stall_threshold: Duration::from_secs(10),
+        disconnect_abort: Duration::from_secs(5),
+    };
+    let h = start_test_agent_with(&root, backend_port, false, "  ", "  AMS_DIR  ", false, tuning).await;
+    let addr = h.local_addr();
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[7100]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let detail = wait_job_done(addr, r.json::<proto::JobAccepted>().job_id).await;
+    assert_eq!(detail.job.state, JobState::Done);
+    assert_eq!(detail.job.init.unwrap().entries[0].state, InitDbState::Succeeded);
+    assert_eq!(st.lock().unwrap().execute_projects, ["AMS_DIR"]);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -844,4 +906,121 @@ async fn m1_m3_prerequisite_and_wildcard_skip_regressions() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root2);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+const PAIRED_ACCESS: &str = "fixture-data-service-access-ephemeral-0001";
+const PAIR_SECRET: &str = "fixture-pair-claim-ephemeral-secret-0001";
+
+async fn fake_issuer(expire_on: usize) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let calls = observed.clone();
+    tokio::spawn(async move {
+        let mut count = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut bytes=vec![0;16384];
+            let n=stream.read(&mut bytes).await.unwrap();
+            let req=String::from_utf8_lossy(&bytes[..n]);
+            let path=req.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+            let auth=req.lines().find_map(|l|l.strip_prefix("Authorization: Bearer "));
+            let data: Value=serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+            calls.lock().unwrap().push(path.to_owned());
+            let (status,reply)=match path {
+                "/auth/pair/begin" if auth.is_none() => (200,json!({"code":"TESTabcdefgh","secret":PAIR_SECRET,"mdb":"/ALL","project":"TestProj","namespace":"test-ns"})),
+                "/auth/pair/claim" if auth.is_none() && data["secret"]==PAIR_SECRET && data["code"]=="TESTabcdefgh" => (200,json!({"access_token":PAIRED_ACCESS})),
+                "/auth/model-ticket" if auth==Some(PAIRED_ACCESS) => {
+                    count+=1;
+                    if count>=expire_on {(401,json!({"message":PAIRED_ACCESS}))}
+                    else {(200,json!({"ticket":format!("fixture.header.for-unit-tests-only-{count}")}))}
+                },
+                "/auth/logout" if auth==Some(PAIRED_ACCESS) => (200,json!({"signed_out":true})),
+                _ => (403,json!({})),
+            };
+            let msg=reply.to_string();
+            let out=format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",msg.len());
+            let _=stream.write_all(out.as_bytes()).await;
+        }
+    });
+    (port,observed)
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn paired_batches_are_single_use_preflighted_and_do_not_persist_credentials() {
+    for (tag, status, expire) in [("allow",200,20),("deny",403,20),("conflict",409,20),("offline",503,20),("expired",200,3),("pause_fail",200,4)] {
+        let root=temp_root(tag);
+        let st=Arc::new(Mutex::new(FakeBackendState::new(true,vec![7997,8000])));
+        {
+            let mut g=st.lock().unwrap();
+            g.initialized.insert(7997,true);
+            g.tasks.insert("task-8000".into(),VecDeque::from([json!({"state":"succeeded"})]));
+            g.protected=true;
+            g.access_status=status;
+        }
+        let (data_port,calls)=fake_issuer(expire).await;
+        let port=spawn_fake_backend(st.clone()).await;
+        let tuning=InitRunnerTuning {poll_interval:Duration::from_millis(15),stall_threshold:Duration::from_secs(10),disconnect_abort:Duration::from_secs(3)};
+        let h=start_with_data(&root,port,data_port,true,"TestProj","",false,tuning).await;
+        let addr=h.local_addr();
+        let request=json!({"kind":"init","args":{"dbnums":[7997,8000]},"confirm":true}).to_string();
+        let pair=post(addr,"/v1/rs-server/model-pair",&request).await;
+        assert_eq!(pair.status,200,"{tag} {}",pair.body);
+        assert!(!pair.body.contains(PAIR_SECRET));
+        let response:Value=pair.json();
+        let approval=response["approval"].as_str().unwrap();
+        let changed=request.replace("8000","8001");
+        assert_eq!(request_with_pair(addr,"POST","/v1/jobs",Some(&changed),Some(approval)).await.status,409);
+        let accepted=request_with_pair(addr,"POST","/v1/jobs",Some(&request),Some(approval)).await;
+        assert_eq!(accepted.status,202,"{tag} {}",accepted.body);
+        let id=accepted.json::<Value>()["job_id"].as_u64().unwrap();
+        let detail=wait_job_done(addr,id).await;
+        let report=detail.job.init.as_ref().unwrap();
+        assert_eq!(report.entries[0].state,InitDbState::AlreadyInitialized);
+        assert_eq!(request_with_pair(addr,"POST","/v1/jobs",Some(&request),Some(approval)).await.status,409);
+        for _ in 0..50 {
+            if calls.lock().unwrap().iter().any(|s|s=="/auth/logout"){break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(calls.lock().unwrap().iter().filter(|s|s.as_str()=="/auth/logout").count(),1);
+        {
+            let g=st.lock().unwrap();
+            assert_eq!(g.checked,vec![8000]);
+            if tag=="pause_fail" {
+                assert_eq!(g.execute_dbnums,vec![8000]);
+                assert_eq!((g.resume_calls,g.pause_calls),(1,0));
+                assert_eq!(report.outcome,InitOutcome::Failed);
+                assert!(report.global_abort_reason.as_deref().unwrap().contains("恢复队列暂停"));
+            } else if tag=="allow" {
+                assert_eq!(g.execute_dbnums,vec![8000]);
+                assert_eq!((g.resume_calls,g.pause_calls),(1,1));
+                assert!(g.queue_paused);
+                assert_eq!(g.writes.len(),4);
+                assert_eq!(report.entries[1].state,InitDbState::Succeeded);
+            } else {
+                assert!(g.execute_dbnums.is_empty());
+                if tag!="expired"{assert_eq!((g.resume_calls,g.pause_calls),(0,0));}
+                assert!(report.global_abort_reason.as_deref().is_some_and(|s|s.contains(&format!("HTTP {}",if tag=="expired"{401}else{status}))));
+            }
+            for (i,(_,token)) in g.writes.iter().enumerate() {
+                assert_eq!(token,&format!("fixture.header.for-unit-tests-only-{}",i+1));
+            }
+        }
+        let saved=get(addr,&format!("/v1/jobs/{id}")).await.body;
+        for value in [approval,PAIR_SECRET,PAIRED_ACCESS,"fixture.header.for-unit-tests-only"] {
+            assert!(!saved.contains(value));
+            assert!(!accepted.body.contains(value));
+        }
+        h.shutdown().await;
+        fn check_dir(dir:&std::path::Path,handle:&str) {
+            for item in std::fs::read_dir(dir).unwrap() {
+                let p=item.unwrap().path();
+                if p.is_dir(){check_dir(&p,handle);continue;}
+                let raw=std::fs::read(p).unwrap();
+                let text=String::from_utf8_lossy(&raw);
+                for value in [handle,PAIR_SECRET,PAIRED_ACCESS,"fixture.header.for-unit-tests-only"] {assert!(!text.contains(value));}
+            }
+        }
+        check_dir(&root,approval);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

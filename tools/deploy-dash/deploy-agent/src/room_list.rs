@@ -105,8 +105,8 @@ mod tests {
             counts: rooms_counts::READY.into(),
             owed_dbnums: Some(Vec::new()),
             rooms: vec![
-                RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, member_count: Some(482) },
-                RoomRow { refno: "24381_410".into(), room_num: "R2".into(), name: String::new(), dbnum: None, panel_count: 0, member_count: None },
+                RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, panel_refnos: None, missing_panel_refnos: None, member_count: Some(482), member_counts_by_dbnum: Some([("8000".to_string(), 482)].into()) },
+                RoomRow { refno: "24381_410".into(), room_num: "R2".into(), name: String::new(), dbnum: None, panel_count: 0, panel_refnos: Some(vec![]), missing_panel_refnos: None, member_count: None, member_counts_by_dbnum: None },
             ],
             ..Default::default()
         }

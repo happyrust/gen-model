@@ -85,7 +85,7 @@ impl ConflictRegistry {
 
     pub fn record_duplicate_location(&self, location: &str, mine: &str, other: &str, source: &str) {
         let count = self.upsert(
-            format!("duplicate_location:{location}"),
+            format!("duplicate_location:{}", location.to_ascii_lowercase()),
             "duplicate_location",
             location,
             source,
@@ -157,7 +157,7 @@ impl ConflictRegistry {
         sorted.dedup();
         let list = sorted.iter().map(|db| db.to_string()).collect::<Vec<_>>().join(", ");
         let count = self.upsert(
-            format!("dbnums_overlap:{location}"),
+            format!("dbnums_overlap:{}", location.to_ascii_lowercase()),
             "dbnums_overlap",
             location,
             "manifest",
@@ -192,18 +192,30 @@ impl ConflictRegistry {
         self.map.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
+    /// 只有冲突中的另一台站点以新名称上报，才解除它与本站的重名。
+    pub fn peer_renamed(&self, mine: &str, other: &str) {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let key = format!("duplicate_location:{}", mine.to_ascii_lowercase());
+        if let Some(entry) = map.get_mut(&key) {
+            entry.hosts.retain(|host| !host.trim_end_matches('/').eq_ignore_ascii_case(other.trim_end_matches('/')));
+            if entry.hosts.len() < 2 {
+                map.remove(&key);
+            }
+        }
+    }
+
     pub fn clear_duplicate_location(&self, location: &str) {
         self.map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&format!("duplicate_location:{location}"));
+            .remove(&format!("duplicate_location:{}", location.to_ascii_lowercase()));
     }
 
     pub fn clear_dbnums_overlap(&self, location: &str) {
         self.map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&format!("dbnums_overlap:{location}"));
+            .remove(&format!("dbnums_overlap:{}", location.to_ascii_lowercase()));
     }
 }
 

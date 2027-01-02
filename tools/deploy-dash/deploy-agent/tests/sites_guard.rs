@@ -592,3 +592,25 @@ async fn a_mock_site_is_locked_by_the_name_in_its_status() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `POST /v1/config/apply` 遵守跨站点端口冲突与工程名锁定约束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_apply_enforces_cross_site_port_conflict_and_name_lock() {
+    let root = temp_root("apply-guard");
+    package_into(&root);
+    let h = start_default(&root, FixtureName::Stopped).await;
+    let addr = h.local_addr();
+    create_site(addr, SITE_A, CODE_A, PORTS_A).await;
+    create_site(addr, SITE_B, CODE_B, PORTS_B).await;
+    wait_sites(addr, "三个站点就绪", |l| all_seen(l, 3)).await;
+
+    let pb = via(SITE_B);
+    let r_port = send_json(addr, "POST", &format!("{pb}/config/apply"), &json!({ "rs_server": PORTS_A[2], "confirm": true })).await;
+    assert_eq!(r_port.outcome(), want(409, proto::site_error_code::SITE_PORT_CONFLICT), "{}", r_port.body);
+
+    let r_name = send_json(addr, "POST", &format!("{pb}/config/apply"), &json!({ "project": { "name": "丙站" }, "confirm": true })).await;
+    assert_eq!(r_name.outcome(), want(409, proto::site_error_code::SITE_NAME_READONLY), "{}", r_name.body);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

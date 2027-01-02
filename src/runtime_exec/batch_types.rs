@@ -60,7 +60,7 @@ pub struct DataBatchResult {
     pub deleted_elements: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_advance:
-        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model::window_root_plan::CredentialAdvanceReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_base_sesno: Option<i32>,
 }
@@ -137,11 +137,11 @@ pub struct ModelUnitResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms_after: Option<Vec<crate::model_domain::unit_room_snapshot::RoomRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_before: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_before: Option<crate::model::unit_geometry_snapshot::GeometrySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_after: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_after: Option<crate::model::unit_geometry_snapshot::GeometrySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_diff: Option<crate::fast_model::unit_geometry_snapshot::GeometryDiff>,
+    pub geometry_diff: Option<crate::model::unit_geometry_snapshot::GeometryDiff>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -222,11 +222,8 @@ pub fn collect_unit_tasks(
         if !unit.will_generate || root_deleted || !seen.insert(unit.root_refno.as_str()) {
             continue;
         }
-        let unit_publish_base_sesno = unit_publish_base_sesno.filter(|_| {
-            !cascade_target_roots
-                .iter()
-                .any(|root| root == &unit.root_refno)
-        });
+        let forced = cascade_target_roots.iter().any(|root| root == &unit.root_refno);
+        let unit_publish_base_sesno = unit_publish_base_sesno.filter(|_| !forced);
         tasks.push(UnitTask {
             dbnum,
             root_refno: unit.root_refno.clone(),
@@ -235,9 +232,8 @@ pub fn collect_unit_tasks(
             attempts: 0,
             old_owner: unit.old_owner.clone(),
             new_owner: unit.new_owner.clone(),
-            transform: transform_units
-                .iter()
-                .find(|hint| hint.root_refno == unit.root_refno)
+            transform: transform_units.iter()
+                .find(|hint| !forced && hint.root_refno == unit.root_refno)
                 .cloned(),
             unit_publish: unit_publish_base_sesno.map(|source_start_sesno| UnitPublishHint {
                 source_start_sesno,
@@ -255,6 +251,14 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
     for task in units {
         match merged.get_mut(&(task.dbnum, task.root_refno.clone())) {
             Some(existing) => {
+                // 整根请求没有提示。只要有一票要求整根或两票依赖的窗口/快路不同，就丢弃全部优化。
+                if existing.source_end_sesno != task.source_end_sesno
+                    || existing.transform != task.transform
+                    || existing.unit_publish != task.unit_publish
+                {
+                    existing.transform = None;
+                    existing.unit_publish = None;
+                }
                 existing.source_end_sesno = existing.source_end_sesno.max(task.source_end_sesno);
                 existing.attempts = existing.attempts.max(task.attempts);
                 if !task.noun.is_empty() {
@@ -266,12 +270,6 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
                 if task.new_owner.is_some() {
                     existing.new_owner = task.new_owner;
                 }
-                if task.transform.is_some() {
-                    existing.transform = task.transform;
-                }
-                if task.unit_publish.is_some() {
-                    existing.unit_publish = task.unit_publish;
-                }
             }
             None => {
                 merged.insert((task.dbnum, task.root_refno.clone()), task);
@@ -279,6 +277,37 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
         }
     }
     merged.into_values().collect()
+}
+
+/// 以冻结时的库号与根身份核对最终回执，不依赖生成或回退的完成顺序。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FrozenModelRoots {
+    roots: std::collections::HashSet<(u32, String)>,
+    repeated: bool,
+}
+
+impl FrozenModelRoots {
+    pub(crate) fn new(roots: impl IntoIterator<Item = (u32, String)>) -> Self {
+        let mut plan = Self::default();
+        for key in roots {
+            plan.repeated |= !plan.roots.insert(key);
+        }
+        plan
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub(crate) fn matches(&self, units: &[ModelUnitResult]) -> bool {
+        if self.repeated || self.len() != units.len() {
+            return false;
+        }
+        let mut pending = self.roots.iter()
+            .map(|(db, root)| (*db, root.as_str()))
+            .collect::<std::collections::HashSet<_>>();
+        units.iter().all(|u| pending.remove(&(u.dbnum, u.root_refno.as_str())))
+    }
 }
 
 pub fn aggregate_manual_status(

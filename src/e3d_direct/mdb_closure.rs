@@ -706,8 +706,15 @@ fn locate_main(scans: &[RootScan], project_name: &str) -> Result<ProjectLocation
 
 /// 现算一次闭包：扫根 → 定位主项目 → 读（或取缓存的）声明 → 逐码定位。
 pub fn resolve(roots: &[PathBuf], project_name: &str, mdb: &str, timeout: Duration) -> ClosurePlan {
+    resolve_in_folder(roots, project_name, None, mdb, timeout)
+}
+
+fn resolve_in_folder(roots: &[PathBuf], project_name: &str, folder: Option<&str>, mdb: &str, timeout: Duration) -> ClosurePlan {
     let scans = scan_roots(roots, timeout);
-    let main = locate_main(&scans, project_name);
+    let main = match folder {
+        Some(dir) => locate_project_folder(&scans, dir),
+        None => locate_main(&scans, project_name),
+    };
     let declaration = match &main {
         Ok(location) => {
             declaration(&location.db_dirs, project_name, mdb).map_err(|error| format!("{error:#}"))
@@ -737,7 +744,13 @@ fn plan_key(roots: &[PathBuf], project_name: &str, mdb: &str) -> Vec<String> {
 /// 按配置现算闭包并留作最近一份。
 pub fn resolve_for(db_option: &DbOption) -> Arc<ClosurePlan> {
     let roots = search_roots(db_option);
-    let plan = Arc::new(resolve(&roots, &db_option.project_name, &db_option.mdb_name, DEFAULT_ROOT_SCAN_TIMEOUT));
+    let plan = Arc::new(resolve_in_folder(
+        &roots,
+        &db_option.project_name,
+        crate::options::project_folder(),
+        &db_option.mdb_name,
+        DEFAULT_ROOT_SCAN_TIMEOUT,
+    ));
     if let Ok(mut slot) = latest_slot().write() {
         *slot = Some((plan_key(&roots, &db_option.project_name, &db_option.mdb_name), plan.clone()));
     }
@@ -995,6 +1008,20 @@ mod tests {
             [8000]
         );
         forget_declaration(project, "ALL");
+    }
+
+    #[test]
+    fn explicit_folder_preserves_the_logical_project_name() {
+        let fixture = Fixture::new("explicit-folder");
+        let dir = fixture.dir("AMS_REAL/ams000");
+        fixture.dir("Logical/xyz000");
+        seed_declaration("Logical", "ALL", &[(None, 8000, "/D")]);
+        let roots = [fixture.root.clone()];
+        let plan = resolve_in_folder(&roots, "Logical", Some("AMS_REAL"), "ALL", DEFAULT_ROOT_SCAN_TIMEOUT);
+        let main = &plan.projects[plan.main.unwrap()];
+        assert_eq!(main.name, "Logical");
+        assert_eq!(identities(&main.db_dirs), identities(&[dir]));
+        assert!(resolve_in_folder(&roots, "Logical", Some("missing"), "ALL", DEFAULT_ROOT_SCAN_TIMEOUT).main.is_none());
     }
 
     /// `project_name` 写成项目码也认（§8 Q4）。

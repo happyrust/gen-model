@@ -11,7 +11,7 @@
   ],
   "listen": { "loopback_only": false },
   "database": { "host": "127.0.0.1", "user": "", "password_set": false },
-  "rs_server": { "plat_url": "", "plat_ukey_set": false, "puhua_database_ip": "", "puhua_database_user": "", "puhua_database_password_set": false, "mysql_ip": "", "mysql_port": "", "mysql_user": "", "mysql_password_set": false },
+  "rs_server": { "plat_url": "", "plat_ukey_set": false, "puhua_database_ip": "", "puhua_database_port": "", "puhua_database_user": "", "puhua_database_password_set": false, "mysql_ip": "", "mysql_port": "", "mysql_user": "", "mysql_password_set": false },
   "guard": { "min_commit_free_gb": 6.0, "abort_commit_free_gb": 4.0, "max_backend_gb": 0.0, "min_disk_free_gb": 2.0, "protect_ports": [8023, 8029] },
   "init": { "dbnums": [], "auto_new": false },
   "backend_config": { "generated": true, "drift": [ { "key": "web_server.port", "want": "8022", "have": "8020" } ] },

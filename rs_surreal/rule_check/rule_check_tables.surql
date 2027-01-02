@@ -1,7 +1,7 @@
 -- ============================================================================
 -- 规则校验持久化域 · 表与索引（首启自动执行）
 --
--- 执行方：`src/fast_model/rule_check/store.rs::ensure_rule_check_schema`
+-- 执行方：`src/spatial/rule_check/store.rs::ensure_rule_check_schema`
 -- （`include_str!` 冻进二进制，进程内 OnceCell 只跑一次，幂等可重试）。
 --
 -- 设计约束：
@@ -19,6 +19,7 @@ DEFINE INDEX IF NOT EXISTS idx_rule_check_runs_created_at ON TABLE rule_check_ru
 DEFINE INDEX IF NOT EXISTS idx_rule_check_runs_status ON TABLE rule_check_runs FIELDS status;
 
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_id ON TABLE rule_check_findings FIELDS run_id;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_seq ON TABLE rule_check_findings FIELDS run_id, seq;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_rule ON TABLE rule_check_findings FIELDS run_id, rule_id;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_engine ON TABLE rule_check_findings FIELDS run_id, engine;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_fingerprint ON TABLE rule_check_findings FIELDS fingerprint;

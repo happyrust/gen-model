@@ -7,6 +7,7 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useUiStore } from '../../src/stores/uiStore';
 import { useStatusStore } from '../../src/stores/statusStore';
 import { QUEUE_MODE_KEY } from '../../src/stores/storageKeys';
 import QueueView from '../../src/views/queue/QueueView.vue';
@@ -60,6 +61,24 @@ function open(mode?: string) {
 // 两档切换
 // =====================================================================================================================
 describe('两档切换', () => {
+  it('增量筛选和 RVM 校核互斥，离开增量任务页会卸载校核表', async () => {
+    const p = open();
+    const ui = useUiStore();
+    ui.curView = 'queue';
+    for (const mode of ['filter', 'verify', 'filter', 'names', 'batch', 'verify']) {
+      await p.modeBtn(mode).trigger('click');
+      expect(p.w.findAll('#q-mode [aria-pressed="true"]').map(btn => btn.attributes('data-q-mode'))).toEqual([mode]);
+      expect(p.w.find('[aria-label="增量筛选"]').exists()).toBe(mode === 'filter');
+      expect(p.w.find('[aria-label="实时校核设置"]').exists()).toBe(mode === 'verify');
+      expect(p.hidden('.q-cols')).toBe(mode !== 'batch');
+      expect(p.hidden('#q-names')).toBe(mode !== 'names');
+    }
+    expect(localStorage.getItem(QUEUE_MODE_KEY)).toBe('verify');
+    ui.curView = 'overview';
+    await nextTick();
+    expect(p.w.find('[aria-label="实时校核设置"]').exists()).toBe(false);
+  });
+
   it('缺省是「批次」：原来的四张卡和队列都在，「按名称」那一档藏着', () => {
     const p = open();
     expect([p.shows(), p.modeBtn('batch').classes().includes('active'), p.modeBtn('batch').attributes('aria-pressed'), p.modeBtn('names').attributes('aria-pressed'), p.w.find('.q-head .q-note').text()].join(' | '))
@@ -72,7 +91,7 @@ describe('两档切换', () => {
     const names = [p.shows(), p.modeBtn('names').classes().includes('active'), p.modeBtn('names').attributes('aria-pressed'), localStorage.getItem(QUEUE_MODE_KEY), p.w.find('.q-head .q-note').text(), p.reads().length].join(' | ');
     await p.modeBtn('batch').trigger('click');
     expect([names, p.shows(), localStorage.getItem(QUEUE_MODE_KEY)].join(' / '))
-      .toBe('按名称 | true | true | names | 同一个库里名称相同就认作同一个构件，不看参考号 | 0 / 四张卡+队列 / batch');
+      .toBe('按名称 | true | true | names | 同库内按真实名称和类型配对 | 0 / 四张卡+队列 / batch');
   });
 
   it('上次选的是「按名称」：打开就是它；暂停说明那一条两档都照常', () => {
@@ -140,7 +159,7 @@ describe('批次列表与结果表', () => {
     await p.w.find('#qn-chips [data-filter="modified"]').trigger('click');
     await settle();
     expect([before, chips().filter((c) => c.classes().includes('accent')).map((c) => c.attributes('data-filter')).join(), p.reads().pop()].join(' | '))
-      .toBe('全部* 新增 1 删除 1 修改 1 未修改 2 | modified | /v1/name-diff?dbnum=7997&from=447&b=448&category=modified&limit=100');
+      .toBe('变化及换号* 新增 1 删除 1 修改 1 未修改 2 | modified | /v1/name-diff?dbnum=7997&from=447&b=448&category=modified&limit=100');
   });
 
   it('还有下一页时画翻页：点「下一页」带着后端给的 cursor 去读', async () => {
@@ -177,6 +196,23 @@ describe('批次列表与结果表', () => {
 // 交付单元与折叠的几样
 // =====================================================================================================================
 describe('交付单元与折叠的几样', () => {
+  it('可继续查看第 201 个交付单元与成员原因，重新查询后从头展示', async () => {
+    const units = Array.from({ length: 201 }, (_, i) => ({
+      ...fx.report.units[1], name: '/U' + i, refno: '8000/' + i, changes: ['成员 BOX 尺寸改变'],
+    }));
+    answer = () => json(view({ units, stale_predecessors: ['8000/400'] }));
+    const p = open('names');
+    await p.pick();
+    expect(p.w.findAll('#qn-units-body tr')).toHaveLength(200);
+    expect(p.w.text()).toContain('已排除的同名旧记录 · 8000/400');
+    await p.w.get('[data-more-units]').trigger('click');
+    expect(p.w.get('[data-unit="/U200"]').text()).toContain('成员 BOX 尺寸改变');
+    expect(p.w.find('[data-more-units]').exists()).toBe(false);
+    await p.w.get('#qn-refresh').trigger('click');
+    await settle();
+    expect(p.w.findAll('#qn-units-body tr')).toHaveLength(200);
+  });
+
   it('交付单元：一句汇总，每个单元一行（类别、参考号、属于它的行）；两个会话比时基准那一格是空的', async () => {
     const p = open('names');
     await p.pick();

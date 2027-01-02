@@ -38,6 +38,11 @@ pub struct RsForwardUsersRead {
 }
 
 impl RsForwardUsersRead {
+    /// 兼容旧版 rs-server 返回的人员库提示，保留原始应答和人员信息。
+    pub fn display_reason(&self) -> String {
+        self.reason.replace("\u{666e}\u{534e}平台", "布置平台").replace("\u{666e}\u{534e}", "布置平台")
+    }
+
     pub fn ok(source: impl Into<String>, users: Vec<RsForwardUser>, reason: impl Into<String>) -> Self {
         Self { state: "ok".into(), source: source.into(), users, reason: reason.into() }
     }
@@ -195,6 +200,8 @@ pub struct LockInfo {
 /// 后端自报的健康（`status -Json` 的 `backend`，来自 `/api/v1/health`）。
 #[derive(Clone, Debug, Default)]
 pub struct BackendHealth {
+    #[cfg(feature = "remote")]
+    pub resources: Option<deploy_dash_proto::RuntimeResources>,
     pub status: String,
     pub degraded_sections: Vec<String>,
     pub mdb_closure_status: String,
@@ -1042,8 +1049,10 @@ impl RowProgress {
 /// 近 24 小时做完的一个数据任务。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DoneRow {
+    pub task_id: String,
     pub dbnum: u32,
     pub ok: bool,
+    pub data_applied: Option<bool>,
     pub intent: String,
     pub start_sesno: Option<i64>,
     pub end_sesno: Option<i64>,
@@ -1131,6 +1140,7 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数（库里 `inst_relate` 按库号数）；数不出来是 None。
     pub pieces: Option<u64>,
+    pub model_verdict: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1220,6 +1230,14 @@ impl HistorySeed {
     pub fn empty() -> Self {
         Self { states: Default::default(), cpu: Default::default(), mem: Default::default(), disk: Vec::new(), commit: Vec::new(), queue: Vec::new() }
     }
+}
+
+#[test]
+fn rs_forward_display_reason_keeps_fallback_details() {
+    let read = RsForwardUsersRead::ok("pdms", vec![], "未连接\u{666e}\u{534e}人员库，已回退 PDMS 用户列表");
+    assert_eq!(read.display_reason(), "未连接布置平台人员库，已回退 PDMS 用户列表");
+    let err = RsForwardUsersRead::unavailable("error", "\u{666e}\u{534e}平台连接超时");
+    assert_eq!(err.display_reason(), "布置平台连接超时");
 }
 
 #[cfg(test)]

@@ -692,6 +692,11 @@ fn stress_randomized_deterministic_model_fuzz() {
     const FUZZ_DBS: &[u32] = &[
         8300, 8301, 8302, 8303, 8304, 8305, 8306, 8307, 8308, 8309, 8310, 8311,
     ];
+    let db_type_of = |dbnum: u32| match dbnum % 3 {
+        0 => "SYST",
+        1 => "CATA",
+        _ => "DESI",
+    };
     let mut applied: BTreeMap<u32, i32> = FUZZ_DBS.iter().map(|&d| (d, 10)).collect();
     let mut file_latest: BTreeMap<u32, i32> = FUZZ_DBS.iter().map(|&d| (d, 10)).collect();
     let mut epoch = 0u64;
@@ -699,11 +704,7 @@ fn stress_randomized_deterministic_model_fuzz() {
     for step in 0..10_000usize {
         let choice = rng.next_usize(100);
         let dbnum = FUZZ_DBS[rng.next_usize(FUZZ_DBS.len())];
-        let db_type = match dbnum % 3 {
-            0 => "SYST",
-            1 => "CATA",
-            _ => "DESI",
-        };
+        let db_type = db_type_of(dbnum);
         if choice < 45 {
             let cur_applied = applied[&dbnum];
             let next_latest = if rng.next_usize(5) == 0 {
@@ -783,18 +784,18 @@ fn stress_randomized_deterministic_model_fuzz() {
     let _ = plane.resume();
     for dbnum in FUZZ_DBS {
         let latest = file_latest[dbnum];
-        let reset = make_batch(*dbnum, "DESI", 0, BatchIntent::ApplyWindow, None, applied[dbnum], latest);
+        let reset = make_batch(*dbnum, db_type_of(*dbnum), 0, BatchIntent::ApplyWindow, None, applied[dbnum], latest);
         let _ = plane.enqueue(&reset, false, "2026-12-07T18:00:00+08:00", &mut make_id);
     }
-    let drain_epoch = plane.begin_discovery();
-    let _ = plane.adopt_stale_rows(drain_epoch);
-    let _ = plane.install_manifest(
-        drain_epoch,
-        [DataPhase::Meta, DataPhase::Catalogue, DataPhase::Design],
-        false,
-        Vec::<PhaseBlocker>::new(),
-    );
-
+    // Match the worker: epoch-zero triggers release holds, then every phase transition
+    // needs another discovery before the next phase can run.
+    let rescan = || {
+        let epoch = plane.begin_discovery();
+        let _ = plane.install_manifest(epoch, [], false, []);
+        let _ = plane.adopt_stale_rows(epoch);
+    };
+    rescan();
+    let mut rescans = 0;
     let mut drained = 0usize;
     while drained < 500 {
         for r_db in plane.running_data_dbnums() {
@@ -807,12 +808,17 @@ fn stress_randomized_deterministic_model_fuzz() {
                 plane.finish(job.dbnum);
                 drained += 1;
             }
+            DispatchOutcome::Idle if plane.take_rescan_requested() => {
+                rescans += 1;
+                assert!(rescans <= 3, "the three phases must make progress");
+                rescan();
+            }
             DispatchOutcome::Idle => break,
             DispatchOutcome::HeadNeedsExclusive => unreachable!(),
         }
     }
     assert_control_plane_invariants(&plane);
-    assert!(plane.snapshot().is_empty(), "fuzzed queue must drain completely");
+    assert!(plane.snapshot().is_empty(), "fuzzed queue must drain completely: {:?}", plane.snapshot());
 
     println!(
         "[stress_randomized_deterministic_model_fuzz] steps=10000 drained={drained} elapsed_ms={}",

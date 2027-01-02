@@ -3,12 +3,14 @@
 
 这个脚本只做「拷贝 + 清单 + 压缩」：不编译任何东西，不起任何服务，不改任何源目录。
 各部件在哪、是哪个提交编的，写在一份说明文件里（-Spec，JSON）；样子见 package\release-spec.example.json。
-口令类的东西它不显示、不写进清单：后端的配置模板拷进包之后，点了名的账号口令键（缺省是 MySQL、普华库
+口令类的东西它不显示、不写进清单：后端的配置模板拷进包之后，点了名的账号口令键（缺省是 MySQL、布置平台库
 那两对）清成空串，别的行逐字节不动；清完再查一遍，名字像口令 / 令牌的键还带着值就不出包。全程只说键名。
 
 用法（要 PowerShell 7；Windows PowerShell 5.1 也能跑，只是清单的 JSON 排版难看些）：
   pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json>
   pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json> -NoZip     只摆目录、写清单，不压缩
+  pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json> -Variant HH
+  显式选择 HD / HH 时，从 variants 选择一整套来源，核对本地 origin 分支引用和实际二进制。
 
 包里的布局（解压出来就是运行目录，配置里的相对路径都按它写）：
   stack.ps1  stack.cmd  stack.default.toml  stack.example.toml
@@ -32,7 +34,8 @@ param(
     [string]$Stage = '',
     [string]$OutDir = '',
     [switch]$NoZip,
-    [switch]$Force
+    [switch]$Force,
+    [Alias('ProjectVariant')][ValidateSet('HD', 'HH')][string]$Variant
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,16 +66,32 @@ $name = [string](Opt $s 'package_name' '')
 if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { Fail "说明文件里的 package_name 只能用字母、数字、点、横线、下划线，现在是「$name」" }
 $src = Opt $s 'sources'
 if ($null -eq $src) { Fail '说明文件里没有 sources 这一节' }
+$variants = Opt $s 'variants'
+if (-not $Variant -and (Opt $s 'project_variant')) { $Variant = [string]$s.project_variant }
+if ($variants -and -not $Variant) { Fail '说明文件包含 variants，请用 -Variant HD 或 -Variant HH 选择项目类型' }
+$selected = $null
+if ($Variant) {
+    if ($Variant -notin @('HD', 'HH')) { Fail 'project_variant 只接受 HD 或 HH' }
+    $Variant = $Variant.ToLowerInvariant()
+    $selected = Opt $variants $Variant
+    if (-not $selected) { Fail "说明文件缺少 variants.$Variant，不能回退到其他项目的程序" }
+    $name += "-$Variant"
+}
 $stage = $Stage
 if (-not $stage) { $stage = [string](Opt $s 'stage_dir' '') }
 if (-not $stage) { Fail '没说包摆在哪：给 -Stage，或在说明文件里写 stage_dir' }
 $stage = [System.IO.Path]::GetFullPath($stage)
+if ($Variant) { $stage = Join-Path $stage $Variant }
 $outDir = $OutDir
 if (-not $outDir) { $outDir = [string](Opt $s 'out_dir' '') }
 if (-not $NoZip -and -not $outDir) { Fail '没说 zip 放哪：给 -OutDir，或在说明文件里写 out_dir（只摆目录不压缩就加 -NoZip）' }
 
 function Get-Source([string]$Key, [switch]$Optional) {
-    $value = [string](Opt $src $Key '')
+    $group = $src
+    if ($selected -and $Key -in @('backend_exe','backend_pdb','rs_server_exe','rs_server_resource','rs_server_assets')) {
+        $group = $selected
+    }
+    $value = [string](Opt $group $Key '')
     if (-not $value) { if ($Optional) { return '' }; Fail "说明文件的 sources 里缺 $Key" }
     if (-not (Test-Path -LiteralPath $value)) { Fail "sources.$Key 指的东西不存在：$value" }
     return (Resolve-Path -LiteralPath $value).Path
@@ -89,6 +108,13 @@ function Get-ExeVersionString([string]$ExePath, [string]$Fallback = '') {
         } catch { }
     }
     return $Fallback
+}
+
+# 旧说明文件仍按原样收集预编译的部件。选择项目类型后，先验证再触碰已有目录。
+if ($selected) {
+    . (Join-Path $here 'Test-StackVariant.ps1')
+    $identity = Get-StackVariantIdentity $Variant $selected
+    Step "项目 $Variant，rs-server $($identity.rs.branch) @ $($identity.rs.commit)"
 }
 
 # ───────────── 摆包的目录：只动自己建的 ─────────────
@@ -151,6 +177,20 @@ function Test-FileHasAscii([string]$Path, [string]$Text) {
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
 $backendExe = Get-Source 'backend_exe'
 Copy-One $backendExe 'bin\aios-database.exe'
+# 无人值守导出只带启动器；独立项目、凭据和可写的 Design 测试工具不进监控包。
+foreach ($rvmScriptName in 'run_ams_c_entrymacro.bat', 'launch_detached.ps1') {
+    $launcher = Join-Path $PSScriptRoot "..\e3d\$rvmScriptName"
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf) -or (Get-Item -LiteralPath $launcher).Length -eq 0) {
+        Fail "缺少增量校核启动脚本：$rvmScriptName"
+    }
+    Copy-One $launcher "bin\scripts\e3d\$rvmScriptName"
+}
+if ($env:AIOS_HISTORY_RUNTIME_INPUT) {
+    $stageTool = Join-Path $PSScriptRoot '../history_archive/stage_runtime.py'
+    & python $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin')
+    if ($LASTEXITCODE -ne 0) { throw "DuckLake runtime validation failed" }
+}
+
 if ([bool](Opt $s 'include_backend_pdb' $true)) {
     $backendPdb = Get-Source 'backend_pdb' -Optional
     if (-not $backendPdb) {
@@ -256,8 +296,10 @@ $hasDeployTools = [bool]($deployDashExe -or $deployAgentExe)
 $copyVcToTools = $hasDeployTools -and ($deployToolsDir -ine 'bin') -and ($(if ($null -ne $vcToToolsRaw) { [bool]$vcToToolsRaw } else { $true }))
 $toolVcDlls = @()
 $vcVersion = ''
+$vcSource = Get-Source 'vc_runtime_dir' -Optional
+if (-not $vcSource) { $vcSource = Join-Path $env:SystemRoot 'System32' }
 foreach ($dll in $vcNames) {
-    $from = Join-Path $env:SystemRoot "System32\$dll"
+    $from = Join-Path $vcSource $dll
     if (-not (Test-Path -LiteralPath $from)) { Fail "这台打包机上没有 $from。先装 VC++ 2015–2022 运行时（x64）再打包" }
     Copy-One $from "bin\$dll"
     if ($copyVcToTools) {
@@ -277,7 +319,7 @@ Copy-One (Get-Source 'backend_config_template') 'config\DbOption.factory.toml'
 #   · 行留着、只把值换成 ""：后端解析配置时这几个键不能缺（缺了整份配置读不进来）。行尾的注释一并去掉（里面可能重复着值）。
 #   · 只认顶层的键（第一个 [表头] 之前的）；别的行逐字节不动，换行符和 BOM 照旧。
 #   · 全程只说键名：值不显示、不进清单。
-# 缺省清的是 MySQL、普华库各自的「账号 + 口令」。依据：后端（gen-model）编出来的程序里没有 MySQL 这条路，这几个键
+# 缺省清的是 MySQL、布置平台库各自的「账号 + 口令」。依据：后端（gen-model）编出来的程序里没有 MySQL 这条路，这几个键
 # 它只是读进来、从不使用；rs-server 用得到，但入口给它生成配置时本来就把这几项写成空的。2026-11-12 在沙箱里清与不清
 # 各起过一遍，启动用时、日志、冒烟、按需生成、初始化都一样。
 # 数据库（SurrealDB）那一对 v_user / v_password 入口起数据库时要读，留着。
@@ -404,7 +446,8 @@ if ($rsExe) {
         'threed_blueprint\*',
         '【元数据】计划安排*.xlsx',
         '20220614-SSC房间下组织结构.pdf',
-        '化工元数据导入测试.xlsx'
+        '化工元数据导入测试*.xlsx',
+        '~$*.xlsx'
     ))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
     Step "  rs-server\resource\：$n 个文件"
@@ -418,7 +461,12 @@ if ($rsExe) {
     }
     $rsAssets = Get-Source 'rs_server_assets' -Optional
     if ($rsAssets) { $n = Copy-Tree $rsAssets 'rs-server\assets'; Step "  rs-server\assets\：$n 个文件" }
-    if (@(Get-ChildItem -LiteralPath (Join-Path $stage 'rs-server\resource\surreal') -Filter '*.surql' -ErrorAction SilentlyContinue).Count -eq 0) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
+    # 现行 rs-server 由 aios_core 内置公共函数，源码不再保留一份磁盘副本。
+    $rsSurreal = Join-Path $stage 'rs-server\resource\surreal'
+    if (@(Get-ChildItem -LiteralPath $rsSurreal -Filter '*.surql' -File -ErrorAction SilentlyContinue).Count -eq 0) {
+        if (-not $selected) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
+        [void](Copy-Tree (Join-Path $stage 'resource\surreal') 'rs-server\resource\surreal')
+    }
 
     # 后端和 rs-server 各有一份数据库函数库，启动时都灌进同一个库，后启动的说了算——共有的文件必须逐字一样。
     $a = Join-Path $stage 'resource\surreal'
@@ -496,7 +544,8 @@ foreach ($pair in $cmdPairs) {
     Write-Text $pair[1] $text $ascii
 }
 # 包里带的是缺省配置 stack.default.toml；stack.toml 是用户自己的那一份，不进包（见文件头的说明）。
-Write-Text 'stack.default.toml' (Read-Text (Join-Path $here 'package\stack.default.toml')) $utf8Bom
+$defaultConfig = Read-Text (Join-Path $here 'package\stack.default.toml')
+Write-Text 'stack.default.toml' $defaultConfig $utf8Bom
 Write-Text 'stack.example.toml' (Read-Text (Join-Path $here 'stack.example.toml')) $utf8Bom
 
 # 合并部署工具部件元数据（若 spec.components 未显式列出或未补 path 时自动填充）
@@ -504,6 +553,7 @@ $created = Get-Date
 $rawComponents = @(Opt $s 'components' @())
 $componentsList = New-Object System.Collections.ArrayList
 foreach ($c in $rawComponents) {
+    if ($selected -and (Opt $c 'id') -in @('backend','aios-database','rs-server','rs_server')) { continue }
     $d = [ordered]@{}
     if ($c -is [System.Collections.IDictionary]) {
         foreach ($k in $c.Keys) { $d[$k] = $c[$k] }
@@ -511,6 +561,11 @@ foreach ($c in $rawComponents) {
         foreach ($p in $c.PSObject.Properties) { $d[$p.Name] = $p.Value }
     }
     [void]$componentsList.Add([pscustomobject]$d)
+}
+
+if ($selected) {
+    [void]$componentsList.Add($identity.backend)
+    [void]$componentsList.Add($identity.rs)
 }
 
 function Ensure-ToolComponent([string[]]$Ids, [string]$DefaultId, [string]$DefaultTitle, [string]$RelPath, [string]$ExeSource, [string]$SpecVer) {
@@ -580,7 +635,8 @@ foreach ($item in $notIncluded) {
 $knownIssues = @(Opt $s 'known_issues' @())
 $knownLines = @()
 foreach ($item in $knownIssues) { $knownLines += "$($knownLines.Count + 1). $item" }
-$doc = Read-Text (Join-Path $here 'package\INSTALL.zh.md')
+$installDoc = if ($deployAgentRel) { 'package\INSTALL.dashboard.zh.md' } else { 'package\INSTALL.zh.md' }
+$doc = Read-Text (Join-Path $here $installDoc)
 $doc = $doc.Replace('{{KNOWN_ISSUES}}', ($knownLines -join "`n"))
 $doc = $doc.Replace('{{PACKAGE}}', $name).Replace('{{VERSION}}', [string](Opt $s 'version' '')).Replace('{{CREATED}}', $created.ToString('yyyy-MM-dd HH:mm')).Replace('{{ENTRY_VERSION}}', $entryVersion)
 $doc = $doc.Replace('{{COMPONENTS}}', ($componentLines -join "`n")).Replace('{{NOT_INCLUDED}}', ($notIncludedLines -join "`n")).Replace('{{NOT_INCLUDED_NOTE}}', [string](Opt $s 'not_included_note' ''))
@@ -653,6 +709,11 @@ foreach ($file in @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | So
 }
 $byPath = @{}
 foreach ($f in $files) { $byPath[$f.path] = $f }
+if ($selected) {
+    foreach ($part in @($identity.backend, $identity.rs)) {
+        if ($byPath[$part.path].sha256 -ne $part.sha256) { Fail "校验后 $($part.path) 内容发生变化，请重试" }
+    }
+}
 $componentDocs = @()
 foreach ($c in $components) {
     $entry = [ordered]@{}
@@ -698,7 +759,7 @@ $manifest = [ordered]@{
     version = [string](Opt $s 'version' '')
     channel = [string](Opt $s 'channel' '')
     created_at = $created.ToString('yyyy-MM-ddTHH:mm:sszzz')
-    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml；stack.toml 在第一次「开始」时照它生成，是用户自己的，不在包里' }
+    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml。首次配置站点后请保留自己的 stack.toml。' }
     default_ports = Opt $s 'default_ports'
     components = $componentDocs
     vc_runtime = $vcRuntimeDoc
@@ -720,6 +781,7 @@ $manifest = [ordered]@{
     totals = [ordered]@{ files = $files.Count + 1; bytes_without_manifest = $totalBytes }
     files = $files
 }
+if ($selected) { $manifest['project_variant'] = $Variant }
 if ($null -ne $agentDoc) {
     $manifest['agent'] = $agentDoc
 }

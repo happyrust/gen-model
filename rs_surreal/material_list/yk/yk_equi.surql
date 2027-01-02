@@ -2,6 +2,7 @@
 
 remove function fn::yk_equi;
 define function fn::yk_equi($pes: array<record>) {
+    fn::require_room_reference();
     return select 
         fn::pe_to_refno(id) as id,
         refno.NAME as equi_name,

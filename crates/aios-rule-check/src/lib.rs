@@ -14,6 +14,8 @@ use aios_core::{RefU64, SUL_DB};
 use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
 
+pub mod coverage;
+pub mod insulation;
 pub mod host;
 pub mod types;
 
@@ -83,7 +85,7 @@ pub(crate) use geometry::{
     insulation_mm_of, is_equipment_set, is_inst_or_small_box_item, is_same_equipment_member,
     is_same_owner_branch_fitting_pair, margin_for, matches_name_predicate, measure_clearance,
     parse_cardinal_or_pdms_z_dir, parse_dir_vec3, parse_point_vec3, passes,
-    resolve_effective_insulation_mm, resolve_fluid_medium, resolve_item_direction,
+    resolve_fluid_medium, resolve_item_direction,
     resolve_rule_check_config_path, rule_needs_equipment, target_bran_of,
 };
 #[cfg(test)]
@@ -320,7 +322,7 @@ fn finalize_collected_set_items(
             let insu_mm = insulation_mm_of(&item, attrs);
             let keep = match spec.insulation_filter {
                 InsulationFilter::Any => true,
-                InsulationFilter::BareOnly => insu_mm <= 0.0,
+                InsulationFilter::BareOnly => geometry::resolved_layer(item.refno,item.bran_hint,attrs) == Some(0.0),
                 InsulationFilter::InsulatedOnly => insu_mm > 0.0,
             };
             if !keep {
@@ -362,6 +364,10 @@ struct Candidate {
 /// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
 #[derive(Debug, Clone)]
 struct RawRuleResult {
+    unknown_layers: usize,
+    measured_sources: usize,
+    reused_sources: usize,
+    unmeasured: usize,
     rule: RuleSpec,
     source_items: usize,
     target_items: usize,
@@ -437,7 +443,7 @@ fn evaluate_raw(
 
 const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
 
-pub(crate) fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
+pub(crate) fn rules_need_negative_openings(rules: &[&RuleSpec]) -> bool {
     let contains_neg = |nouns: &[&str]| nouns.iter().any(|n| NEGATIVE_OPENING_NOUNS.contains(n));
     rules.iter().any(|rule| {
         contains_neg(rule.source.nouns)
@@ -456,6 +462,22 @@ fn evaluate_raw_scoped(
     scope: Option<&SiteZoneScope>,
     scope_cfg: &ScopeNamingConfig,
 ) -> RawRuleResult {
+    let mut unknown=HashSet::new();
+    let mut inspect = |spec:&SetSpec, scoped:bool| {
+        if spec.insulation_filter==InsulationFilter::Any && !spec.expand_by_insulation {return;}
+        let mut plain=*spec;
+        plain.insulation_filter=InsulationFilter::Any;
+        plain.expand_by_insulation=false;
+        for item in collect_set_items(&plain, entries,tubes,equipment,attrs,scope_cfg) {
+            if (!scoped || scope.is_none_or(|scope|in_site_zone_scope(item.refno,scope,attrs)))
+                && geometry::resolved_layer(item.refno,item.bran_hint,attrs).is_none() {
+                unknown.insert(item.refno);
+            }
+        }
+    };
+    inspect(&rule.source,!matches!(rule.target,TargetSpec::SameAsSource));
+    if let TargetSpec::Set(spec)=&rule.target {inspect(spec,false);}
+    let unknown_layers=unknown.len();
     let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, scope_cfg);
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => {
@@ -503,7 +525,7 @@ fn evaluate_raw_scoped(
     };
     let target_len = target_items.len();
     if source.is_empty() {
-        return RawRuleResult { rule: *rule, source_items: 0, target_items: target_len, findings: Vec::new(), };
+        return RawRuleResult { unknown_layers, reused_sources: 0, measured_sources: 0, unmeasured: 0, rule: *rule, source_items: 0, target_items: target_len, findings: Vec::new(), };
     }
     let target_tree = AccelerationTree::load(
         target_items
@@ -517,7 +539,7 @@ fn evaluate_raw_scoped(
     );
     let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
     let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
-    evaluate_pairs_with_caches(
+    let mut raw = evaluate_pairs_with_caches(
         rule,
         &source,
         target_len,
@@ -526,7 +548,9 @@ fn evaluate_raw_scoped(
         precise_mode,
         &mut link_cache,
         &mut owner_cache,
-    )
+    );
+    raw.unknown_layers=unknown_layers;
+    raw
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,6 +577,8 @@ fn evaluate_pairs_with_caches(
         TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_) => false,
     };
     let mut findings: Vec<Finding> = Vec::new();
+    let mut measured_sources = 0;
+    let mut unmeasured = 0;
     for item in source {
         let effective_threshold = match rule.op {
             CmpOp::GteSourceAttrOrSpanPlus { attr } => {
@@ -621,75 +647,92 @@ fn evaluate_pairs_with_caches(
         } else {
             None
         };
-        let probe = build_probe(&item.aabb, rule.measure, probe_r, item_dir);
+        let requires_target = matches!(rule.op, CmpOp::OneOf { .. } | CmpOp::Eq { .. } | CmpOp::Range { .. } | CmpOp::Lte);
+        let mut measured_any = false;
+        let mut radius = probe_r.max(1.0);
         let mut nearest: Option<(f32, &RStarBoundingBox, bool)> = None;
         let mut failing: Vec<(f32, &RStarBoundingBox, bool)> = Vec::new();
-        for cand in target_tree.locate_intersecting_bounds(&probe) {
-            if cand.refno == item.refno || is_same_equipment_member(item, cand, attrs) {
-                continue;
-            }
-            let target_bran = if need_brans {
-                target_bran_of(cand, attrs)
-            } else {
-                None
-            };
-            // 同 BRAN 排除必须在挑最近目标之前做：相连的同管邻件间距为 0，
-            if rule.exclude_same_bran && source_bran.is_some() && source_bran == target_bran {
-                continue;
-            }
-            let Some(d) = measure_clearance(
-                rule.measure,
-                item.refno,
-                source_bran,
-                &item.aabb,
-                cand.refno,
-                target_bran,
-                &cand.noun,
-                &cand.aabb,
-                item_dir,
-                attrs,
-            ) else {
-                continue;
-            };
-            // 禁区开区间规则（如电气#B35：≤200 mm 视作同排并柜）须在挑最近目标之前过滤掉豁免项，
-            if let CmpOp::OutsideForbiddenRange {
-                min_exclusive_mm, ..
-            } = rule.op
-                && (d as f64) <= min_exclusive_mm
-            {
-                continue;
-            }
-            // 头尾相连的两根管在接口处贴合：与同 BRAN 排除一样要在挑最近目标之前做；只查不过阈值的候选，
-            if exclude_connected
-                && !passes(rule.op, d, effective_threshold)
-                && brans_linked(item.refno, source_bran, cand.refno, target_bran, attrs, link_cache)
-            {
-                continue;
-            }
-            let same_owner_junction = exclude_connected
-                && !passes(rule.op, d, effective_threshold)
-                && is_same_owner_branch_fitting_pair(
-                    &item.noun,
-                    source_bran,
-                    &cand.noun,
-                    target_bran,
-                    attrs,
-                    owner_cache,
-                );
-            if same_owner_junction && !need_pads && d <= JUNCTION_TOUCH_MAX_MM {
-                continue;
-            }
-            if keep_all {
-                if !passes(rule.op, d, effective_threshold) {
-                    failing.push((d, cand, same_owner_junction));
+        // 必须有参照物的测距逐步扩大检索范围。未命中的墙或同投影楼板不可能更近时停止。
+        loop {
+            let probe = build_probe(&item.aabb, rule.measure, radius, item_dir);
+            for cand in target_tree.locate_intersecting_bounds(&probe) {
+                if cand.refno == item.refno || is_same_equipment_member(item, cand, attrs) {
+                    continue;
                 }
-            } else if nearest.map_or(true, |(best, _, _)| d < best) {
-                nearest = Some((d, cand, same_owner_junction));
+                let target_bran = if need_brans {
+                    target_bran_of(cand, attrs)
+                } else {
+                    None
+                };
+                // 同 BRAN 排除必须在挑最近目标之前做：相连的同管邻件间距为 0，
+                if rule.exclude_same_bran && source_bran.is_some() && source_bran == target_bran {
+                    continue;
+                }
+                let Some(d) = measure_clearance(
+                    rule.measure,
+                    item.refno,
+                    source_bran,
+                    &item.aabb,
+                    cand.refno,
+                    target_bran,
+                    &cand.noun,
+                    &cand.aabb,
+                    item_dir,
+                    attrs,
+                ) else {
+                    continue;
+                };
+                // 禁区开区间规则（如电气#B35：≤200 mm 视作同排并柜）须在挑最近目标之前过滤掉豁免项，
+                if let CmpOp::OutsideForbiddenRange {
+                    min_exclusive_mm, ..
+                } = rule.op
+                    && (d as f64) <= min_exclusive_mm
+                {
+                    continue;
+                }
+                // 头尾相连的两根管在接口处贴合：与同 BRAN 排除一样要在挑最近目标之前做；只查不过阈值的候选，
+                if exclude_connected
+                    && !passes(rule.op, d, effective_threshold)
+                    && brans_linked(item.refno, source_bran, cand.refno, target_bran, attrs, link_cache)
+                {
+                    continue;
+                }
+                let same_owner_junction = exclude_connected
+                    && !passes(rule.op, d, effective_threshold)
+                    && is_same_owner_branch_fitting_pair(
+                        &item.noun,
+                        source_bran,
+                        &cand.noun,
+                        target_bran,
+                        attrs,
+                        owner_cache,
+                    );
+                if same_owner_junction && !need_pads && d <= JUNCTION_TOUCH_MAX_MM {
+                    continue;
+                }
+                measured_any = true;
+                if keep_all {
+                    if !passes(rule.op, d, effective_threshold) {
+                        failing.push((d, cand, same_owner_junction));
+                    }
+                } else if nearest.is_none_or(|(best, prev, _)| d < best || (d == best && cand.refno < prev.refno)) {
+                    nearest = Some((d, cand, same_owner_junction));
+                }
             }
+            if !requires_target || target_items_len == 0 || keep_all
+                || nearest.is_some_and(|(d, _, _)| d <= radius) || radius >= WORLD_EXTENT * 2.0 {
+                break;
+            }
+            radius = nearest.map_or(radius * 2.0, |(d, _, _)| d.max(radius * 2.0));
+        }
+        if measured_any {
+            measured_sources += 1;
+        } else if requires_target {
+            unmeasured += 1;
         }
         let picked = if keep_all {
-            // 稳定排序：并列时保持遍历序，最近的一个与缺省口径挑出的那个相同。
-            failing.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            // 等距候选不能依赖 R 树的遍历顺序，互检去重需要稳定的第二选择。
+            failing.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.refno.cmp(&b.1.refno)));
             failing
         } else {
             match nearest {
@@ -735,7 +778,15 @@ fn evaluate_pairs_with_caches(
             candidates,
         });
     }
-    RawRuleResult { rule: *rule, source_items: source.len(), target_items: target_items_len, findings, }
+    RawRuleResult { unknown_layers: 0,
+        reused_sources: 0,
+        measured_sources,
+        unmeasured,
+        rule: *rule,
+        source_items: source.len(),
+        target_items: target_items_len,
+        findings,
+    }
 }
 
 /// 单次规则批跑内的属性记忆包装器：把对底层 `ElementAttributes` 的重复点查收敛为最多一次，
@@ -859,12 +910,16 @@ impl ElementAttributes for MemoizedElementAttributes {
     }
 
     fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        self.try_children_of(parent).unwrap_or_default()
+    }
+
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
         if let Some(hit) = self.children.get(&parent) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
-        let val = self.inner.children_of(parent);
+        let val = self.inner.try_children_of(parent)?;
         self.children.insert(parent, val.clone());
-        val
+        Ok(val)
     }
 
     fn resolve_ispe_mm(&self, ispe: RefU64, temp_c: Option<f64>, bore_mm: Option<f64>) -> Option<f32> {
@@ -1150,12 +1205,33 @@ impl<'a> BatchEvalCache<'a> {
         self.evaluate_rule_with_source_filter(rule, precise_mode, None)
     }
 
+    fn unknown_layers(&mut self, rule:&RuleSpec) -> usize {
+        let mut missing=HashSet::new();
+        let mut check=|spec:&SetSpec, scoped:bool| {
+            if spec.insulation_filter == InsulationFilter::Any && !spec.expand_by_insulation { return; }
+            let mut all=*spec;
+            all.insulation_filter=InsulationFilter::Any;
+            all.expand_by_insulation=false;
+            let key=self.ensure_full_set(&all);
+            let rows=Arc::clone(&self.full_sets[&key].items);
+            for row in rows.iter() {
+                if (!scoped || self.is_in_scope(row.refno)) && geometry::resolved_layer(row.refno,row.bran_hint,self.attrs).is_none() {
+                    missing.insert(row.refno);
+                }
+            }
+        };
+        check(&rule.source,!matches!(rule.target, TargetSpec::SameAsSource));
+        if let TargetSpec::Set(spec)=&rule.target {check(spec,false);}
+        missing.len()
+    }
+
     fn evaluate_rule_with_source_filter(
         &mut self,
         rule: &RuleSpec,
         precise_mode: bool,
         source_filter: Option<&HashSet<RefU64>>,
     ) -> RawRuleResult {
+        let unknown_layers = self.unknown_layers(rule);
         let source = self.get_source_items(rule);
         let filtered_owned: Vec<Item>;
         let source_slice: &[Item] = match source_filter {
@@ -1170,9 +1246,9 @@ impl<'a> BatchEvalCache<'a> {
         };
         let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source_slice.is_empty());
         let Some(target_tree) = maybe_tree else {
-            return RawRuleResult { rule: *rule, source_items: 0, target_items: target_len, findings: Vec::new(), };
+            return RawRuleResult { unknown_layers, reused_sources: source.len(), measured_sources: 0, unmeasured: 0, rule: *rule, source_items: source.len(), target_items: target_len, findings: Vec::new(), };
         };
-        evaluate_pairs_with_caches(
+        let mut raw = evaluate_pairs_with_caches(
             rule,
             source_slice,
             target_len,
@@ -1181,7 +1257,12 @@ impl<'a> BatchEvalCache<'a> {
             precise_mode,
             &mut self.link_cache,
             &mut self.owner_cache,
-        )
+        );
+        // Compatible baseline covers the unchanged sources of monotone rules.
+        raw.unknown_layers=unknown_layers;
+        raw.reused_sources = source.len() - source_slice.len();
+        raw.source_items = source.len();
+        raw
     }
 }
 
@@ -1266,7 +1347,37 @@ fn select_scoped_items_by_nouns(
 
 /// 定稿：可选的精确复核 → 同对去重（顺延检查同一源剩余违规候选，不吞次近真违规）→ 按实测升序 → 截断。
 /// `exact` 为 None 即缺省 AABB 口径。
+#[cfg(test)]
 fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResultJson {
+    finalize_with_limit(raw, exact, MAX_VIOLATIONS_PER_RULE)
+}
+
+fn effective_requirement(rule: &RuleSpec) -> String {
+    if let CmpOp::OneOf { values_mm, tol_mm } = rule.op {
+        return format!(
+            "{} mm（容差 ±{tol_mm} mm）",
+            values_mm.iter().map(f64::to_string).collect::<Vec<_>>().join(" 或 ")
+        );
+    }
+    if RULES
+        .iter()
+        .find(|r| r.id == rule.id)
+        .is_none_or(|r| r.threshold_mm == rule.threshold_mm)
+    {
+        return rule.requirement.into();
+    }
+    let v = rule.threshold_mm;
+    match rule.op {
+        CmpOp::Gt => format!(">{v} mm"),
+        CmpOp::Gte => format!("≥{v} mm"),
+        CmpOp::Lte => format!("≤{v} mm"),
+        CmpOp::Eq { tol_mm } => format!("={v} mm（容差 ±{tol_mm} mm）"),
+        CmpOp::GteSourceAttrOrSpanPlus { attr } => format!("≥{attr} + {v} mm"),
+        _ => rule.requirement.into(),
+    }
+}
+
+fn finalize_with_limit(mut raw: RawRuleResult, exact: Option<&precise::ExactMap>, limit: usize) -> RuleResultJson {
     let rule = &raw.rule;
     let refine = exact.filter(|_| precise_refinable(rule));
     let mut stats = exact.map(|_| PreciseStatsJson {
@@ -1275,15 +1386,26 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
         ..PreciseStatsJson::default()
     });
     let mut violations: Vec<ViolationJson> = Vec::new();
+    let mut pending_reviews = Vec::new();
+    let mut pending_sources = HashSet::new();
     let mut seen_pairs: HashSet<(RefU64, RefU64)> = HashSet::new();
+    // 隐式管身来自 HashMap，先固定源顺序再为每个源挑选尚未报告的构件对。
+    raw.findings.sort_by_key(|f| f.source_refno);
     for finding in &raw.findings {
-        let surviving = match (refine, stats.as_mut()) {
-            (Some(map), Some(stats)) => refine_finding_candidates(rule, finding, map, stats),
+        let mut surviving = match (refine, stats.as_mut()) {
+            (Some(map), Some(stats)) => {
+                let count = pending_reviews.len();
+                let kept = refine_finding_candidates(rule, finding, map, stats, &mut pending_reviews);
+                if pending_reviews.len() != count { pending_sources.insert(finding.source_refno); }
+                kept
+            },
             _ => finding.candidates.iter().map(Verdict::aabb).collect(),
         };
         if surviving.is_empty() {
             continue;
         }
+        surviving.sort_by(|a, b| a.measured.total_cmp(&b.measured)
+            .then_with(|| a.cand.refno.cmp(&b.cand.refno)));
         let chosen = if rule.dedup_pairs {
             let mut picked: Option<Verdict<'_>> = None;
             for verdict in surviving {
@@ -1317,7 +1439,11 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
             },
             target: ItemJson { refno: target.refno, noun: target.noun.clone(), },
             measured_mm: verdict.measured,
-            threshold_mm: finding.threshold_mm,
+            threshold_mm: match rule.op {
+                CmpOp::OneOf { values_mm, .. } => values_mm.iter().copied().min_by(|a, b|
+                    (verdict.measured as f64 - a).abs().total_cmp(&(verdict.measured as f64 - b).abs())).unwrap_or(finding.threshold_mm),
+                _ => finding.threshold_mm,
+            },
             margin_mm: margin_for(rule.op, verdict.measured, finding.threshold_mm),
             highlight_refnos: vec![
                 finding.source_refno.to_pdms_str(),
@@ -1338,9 +1464,51 @@ fn finalize(raw: RawRuleResult, exact: Option<&precise::ExactMap>) -> RuleResult
     if let Some(stats) = stats.as_mut() {
         stats.kept = violation_total;
     }
-    let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-    violations.truncate(MAX_VIOLATIONS_PER_RULE);
+    let mut coverage = coverage::Coverage::checked(
+        "source",
+        raw.source_items.saturating_sub(raw.unmeasured + pending_sources.len()),
+    );
+    coverage.measured = raw.measured_sources.saturating_sub(pending_sources.len());
+    coverage.from_baseline = raw.reused_sources;
+    coverage.proven_safe = coverage
+        .checked
+        .saturating_sub(coverage.measured + coverage.from_baseline);
+    coverage.miss("missing_reference", raw.unmeasured);
+    coverage.miss("pending_geometry", pending_sources.len());
+    if rule.dedup_pairs {
+        let mut seen = HashSet::new();
+        pending_reviews.retain(|v| {
+            let pair = if v.source_refno < v.target_refno {
+                (&v.source_refno, &v.target_refno)
+            } else {
+                (&v.target_refno, &v.source_refno)
+            };
+            seen.insert((pair.0.clone(), pair.1.clone()))
+        });
+    }
+    if raw.unknown_layers>0 {
+        coverage.reason("insulation_unknown",raw.unknown_layers);
+        coverage.unchecked+=coverage.checked;
+        coverage.checked=0;
+        coverage.from_baseline=0;
+        coverage.proven_safe=0;
+        coverage.measured=0;
+        if coverage.applicable==0 {
+            coverage.applicable=raw.unknown_layers;
+            coverage.unchecked=raw.unknown_layers;
+        }
+    }
+    coverage.pending = pending_reviews.len();
+    if let Some(s) = stats.as_ref() {
+        coverage.reason("mesh_unavailable", s.unavailable);
+        coverage.reason("precise_capped", s.capped);
+    }
+    let truncated = violation_total.saturating_add(pending_reviews.len()) > limit;
+    violations.truncate(limit);
+    pending_reviews.truncate(limit.saturating_sub(violations.len()));
     RuleResultJson {
+        assessment: coverage::Assessment::new(coverage, &effective_requirement(rule), violation_total, violations.len()),
+        pending_reviews,
         id: rule.id,
         issue: rule.issue,
         discipline: rule.discipline,
@@ -1363,7 +1531,9 @@ fn refine_finding_candidates<'a>(
     finding: &'a Finding,
     exact: &precise::ExactMap,
     stats: &mut PreciseStatsJson,
+    pending: &mut Vec<coverage::PendingReview>,
 ) -> Vec<Verdict<'a>> {
+    let pending_before = pending.len();
     let source = precise::Side::of(finding.source_refno, &finding.source_noun);
     let mut kept: Vec<Verdict<'a>> = Vec::new();
     for cand in &finding.candidates {
@@ -1371,17 +1541,16 @@ fn refine_finding_candidates<'a>(
         let target = precise::Side::of(cand.refno, &cand.noun);
         let outcome = precise::lookup(exact, source, target).unwrap_or(precise::ExactOutcome::Unavailable);
         let verdict = match outcome {
-            precise::ExactOutcome::Unavailable => {
-                stats.unavailable += 1;
+            precise::ExactOutcome::Unavailable | precise::ExactOutcome::Capped => {
+                let capped = matches!(outcome, precise::ExactOutcome::Capped);
+                if capped { stats.capped += 1; } else { stats.unavailable += 1; }
                 if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
-                    None
-                } else {
-                    Some(Verdict::aabb(cand))
-                }
-            }
-            precise::ExactOutcome::Capped => {
-                stats.capped += 1;
-                if cand.same_owner_branch_junction && cand.measured <= JUNCTION_TOUCH_MAX_MM {
+                    pending.push(coverage::PendingReview {
+                        source_refno: finding.source_refno.to_pdms_str(),
+                        target_refno: cand.refno.to_pdms_str(),
+                        measured_mm: cand.measured,
+                        reason: if capped { "precise_capped" } else { "mesh_unavailable" },
+                    });
                     None
                 } else {
                     Some(Verdict::aabb(cand))
@@ -1417,13 +1586,7 @@ fn refine_finding_candidates<'a>(
         }
     }
     if kept.is_empty() {
-        stats.cleared += 1;
-    } else {
-        kept.sort_by(|a, b| {
-            a.measured
-                .partial_cmp(&b.measured)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        if pending_before == pending.len() { stats.cleared += 1; }
     }
     kept
 }
@@ -1467,6 +1630,7 @@ fn tag_copy_named(results: &mut [RuleResultJson], copies: &HashSet<RefU64>) {
 /// `run` 的可选项。
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
+    pub keep_all_findings: bool,
     /// 对可复核的净距类规则做精确外表面距复核（见 [`precise`]）。
     pub precise: bool,
     /// 可选的 `SITE` / `ZONE` 范围 refno 列表：仅收窄源物项，目标集保持全量（#420）。
@@ -1477,12 +1641,24 @@ pub struct RunOptions {
     pub source_filter: Option<Arc<HashSet<RefU64>>>,
 }
 
+#[derive(Default)]
+struct OpeningSnapshot {
+    entries: Arc<Vec<(RefU64, String, Aabb)>>,
+    gaps: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl OpeningSnapshot {
+    fn failed(reason: &'static str) -> Self {
+        Self { gaps: [(reason, 1)].into(), ..Default::default() }
+    }
+}
+
 /// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
 /// `GLOBAL_AABB_TREE` 只收录正实体构件，孔洞类规则通过本入口补齐负几何的世界包围盒。
-pub(crate) async fn load_negative_openings_with_host(
+async fn load_negative_openings_with_host(
     host: &dyn crate::host::RuleCheckHost,
     attrs: Arc<dyn ElementAttributes>,
-) -> Arc<Vec<(RefU64, String, Aabb)>> {
+) -> OpeningSnapshot {
     const HOST_NOUNS: &[&str] = &[
         "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
         "SBFI",
@@ -1491,7 +1667,7 @@ pub(crate) async fn load_negative_openings_with_host(
         let tree = GLOBAL_AABB_TREE.read().await;
         let (_state_label, ready) = host.spatial_tree_state();
         if !ready {
-            return Arc::new(Vec::new());
+            return OpeningSnapshot::failed("tree_not_ready");
         }
         let probe = Aabb::new(
             Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
@@ -1503,7 +1679,7 @@ pub(crate) async fn load_negative_openings_with_host(
             .collect()
     };
     if hosts.is_empty() {
-        return Arc::new(Vec::new());
+        return OpeningSnapshot::default();
     }
     hosts.sort_unstable_by_key(|(r, _)| *r);
     let epoch = attrs.lineage_epoch();
@@ -1528,70 +1704,16 @@ pub(crate) async fn load_negative_openings_with_host(
         if let Ok(guard) = lock.read()
             && let Some((_, _, cached)) = guard.iter().find(|(e, hh, _)| *e == epoch && *hh == h)
         {
-            return Arc::clone(cached);
+            return OpeningSnapshot { entries: Arc::clone(cached), ..Default::default() };
         }
     }
 
-    let attrs_collect = Arc::clone(&attrs);
-    let collected = tokio::task::spawn_blocking(move || -> Option<(Vec<(RefU64, String, Aabb)>, u32)> {
-        const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
-        const SUB_CONTAINERS: &[&str] = &["SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",];
-        let mut neg_targets: Vec<(RefU64, String, Aabb)> = Vec::new();
-        let mut seen: HashSet<RefU64> = HashSet::new();
-        for (host, host_aabb) in hosts {
-            for (child_ref, child_noun) in attrs_collect.children_of(host) {
-                if NEG_NOUNS.contains(&child_noun.as_str()) {
-                    if seen.insert(child_ref) {
-                        neg_targets.push((child_ref, child_noun, host_aabb));
-                    }
-                } else if SUB_CONTAINERS.contains(&child_noun.as_str()) {
-                    for (sub_ref, sub_noun) in attrs_collect.children_of(child_ref) {
-                        if NEG_NOUNS.contains(&sub_noun.as_str()) && seen.insert(sub_ref) {
-                            neg_targets.push((sub_ref, sub_noun, host_aabb));
-                        }
-                    }
-                }
-            }
-        }
-        let first_dbnum = neg_targets
-            .iter()
-            .find_map(|(r, _, _)| attrs_collect.dbnum_of(*r))?;
-        Some((neg_targets, first_dbnum))
-    })
-    .await.ok().flatten();
-
-    let Some((neg_targets, first_dbnum)) = collected else {
-        return Arc::new(Vec::new());
-    };
-    let Ok(set) = host.build_db_set(first_dbnum).await else {
-        return Arc::new(Vec::new());
-    };
-
-    let computed = tokio::task::spawn_blocking(move || -> Option<Vec<(RefU64, String, Aabb)>> {
-        let mut out = Vec::with_capacity(neg_targets.len());
-        for (refno, noun, host_aabb) in neg_targets {
-            let r = e3d_io::refno::RefNo::new(refno.get_0(), refno.get_1());
-            let el = set.element(r);
-            let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
-                continue;
-            };
-            let Ok(world) = e3d_model::transform::world_matrix(&el) else {
-                continue;
-            };
-            if let Some(raw_aabb) = transform_local_bounds(&world, lmin, lmax)
-                && let Some(clipped) = clip_negative_to_host(&raw_aabb, &host_aabb)
-            {
-                out.push((refno, noun, clipped));
-            }
-        }
-        Some(out)
-    })
-    .await.ok().flatten();
-
-    let Some(computed) = computed else {
-        return Arc::new(Vec::new());
-    };
-    let arc = Arc::new(computed);
+    let result = resolve_openings(host, attrs, hosts).await;
+    // Never publish a failed or partial enumeration as a clean empty cache hit.
+    if !result.gaps.is_empty() {
+        return result;
+    }
+    let arc = &result.entries;
     if let Some(h) = hosts_hash {
         let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
         if let Ok(mut guard) = lock.write() {
@@ -1599,74 +1721,141 @@ pub(crate) async fn load_negative_openings_with_host(
             if guard.len() >= 4 {
                 guard.remove(0);
             }
-            guard.push((epoch, h, Arc::clone(&arc)));
+            guard.push((epoch, h, Arc::clone(arc)));
         }
     }
-    arc
+    result
 }
 
-fn negative_local_bounds(el: &e3d_io::db_element::DbElement, noun: &str) -> Option<([f64; 3], [f64; 3])> {
-    // 排除建筑级大尺度布尔挖空（如直径 33m 的安全壳环形楼板掏空 NCYL），并对超长冲孔高度做有限截断后再与宿主相交裁剪。
-    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
-    const MAX_CYL_DIAM_MM: f64 = 6000.0;
-    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
-    match noun {
-        "NBOX" => {
-            let x = el.get_double("XLEN").ok().flatten()?;
-            let y = el.get_double("YLEN").ok().flatten()?;
-            let z = el.get_double("ZLEN").ok().flatten()?;
-            if !(x > 0.0 && y > 0.0 && z > 0.0 && x.min(y).min(z) <= MAX_OPENING_SPAN_MM)
-                || (x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM)
-            {
-                return None;
-            }
-            let xc = x.min(MAX_PUNCH_DEPTH_MM);
-            let yc = y.min(MAX_PUNCH_DEPTH_MM);
-            let zc = z.min(MAX_PUNCH_DEPTH_MM);
-            Some(([-0.5 * xc, -0.5 * yc, -0.5 * zc], [0.5 * xc, 0.5 * yc, 0.5 * zc]))
-        }
-        "NCYL" => {
-            let d = el.get_double("DIAM").ok().flatten()?;
-            let h = el.get_double("HEIG").ok().flatten()?.abs();
-            if !(d > 0.0 && d <= MAX_CYL_DIAM_MM && h > 0.0) {
-                return None;
-            }
-            let hc = h.min(MAX_PUNCH_DEPTH_MM);
-            Some(([-0.5 * d, -0.5 * d, -0.5 * hc], [0.5 * d, 0.5 * d, 0.5 * hc]))
-        }
-        "NXTR" => {
-            let h = el.get_double("HEIG").ok().flatten()?;
-            if h.abs() <= 0.0 {
-                return None;
-            }
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            if let Ok(loops) = el.members() {
-                for lp in loops {
-                    if let Ok(verts) = lp.members() {
-                        for vert in verts {
-                            if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
-                                min_x = min_x.min(vx);
-                                max_x = max_x.max(vx);
-                                min_y = min_y.min(vy);
-                                max_y = max_y.max(vy);
-                            }
+type OpeningTarget = (RefU64, String, Aabb);
+
+async fn resolve_openings(
+    host: &dyn crate::host::RuleCheckHost,
+    attrs: Arc<dyn ElementAttributes>,
+    hosts: Vec<(RefU64, Aabb)>,
+) -> OpeningSnapshot {
+    let collected = tokio::task::spawn_blocking(move || {
+        const SUB_CONTAINERS: &[&str] = &["SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR"];
+        let mut result = OpeningSnapshot::default();
+        let mut groups = std::collections::BTreeMap::<u32, Vec<OpeningTarget>>::new();
+        let mut seen = HashSet::new();
+        for (parent, bounds) in hosts {
+            let mut pending = vec![parent];
+            while let Some(node) = pending.pop() {
+                let Ok(children) = attrs.try_children_of(node) else {
+                    *result.gaps.entry("opening_children_failed").or_default() += 1;
+                    continue;
+                };
+                for (id, noun) in children {
+                    if node == parent && id != node && SUB_CONTAINERS.contains(&noun.as_str()) {
+                        pending.push(id);
+                    } else if NEGATIVE_OPENING_NOUNS.contains(&noun.as_str()) && seen.insert(id) {
+                        if let Some(dbnum) = attrs.dbnum_of(id) {
+                            groups.entry(dbnum).or_default().push((id, noun, bounds));
+                        } else {
+                            *result.gaps.entry("opening_db_unavailable").or_default() += 1;
                         }
                     }
                 }
             }
-            let hc = h.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
-            (min_x.is_finite()
-                && max_x > min_x
-                && max_y > min_y
-                && (max_x - min_x) <= MAX_OPENING_SPAN_MM
-                && (max_y - min_y) <= MAX_OPENING_SPAN_MM)
-                .then_some(([min_x, min_y, 0.0f64.min(hc)], [max_x, max_y, 0.0f64.max(hc)]))
         }
-        _ => None,
+        (result, groups)
+    }).await;
+    let Ok((mut result, groups)) = collected else {
+        return OpeningSnapshot::failed("opening_load_failed");
+    };
+    let mut entries = Vec::new();
+    for (dbnum, targets) in groups {
+        let count = targets.len();
+        let Ok(set) = host.build_db_set(dbnum).await else {
+            *result.gaps.entry("opening_db_unavailable").or_default() += count;
+            continue;
+        };
+        let computed = tokio::task::spawn_blocking(move || {
+            let mut items = Vec::new();
+            let mut errors = Vec::new();
+            for (id, noun, bounds) in targets {
+                let el = set.element(e3d_io::refno::RefNo::new(id.get_0(), id.get_1()));
+                let (lo, hi) = match negative_local_bounds(&el, &noun) {
+                    Ok(Some(bounds)) => bounds,
+                    Ok(None) => continue, // deliberately excluded large structural cut-out
+                    Err(()) => {
+                        errors.push("opening_geometry_failed");
+                        continue;
+                    }
+                };
+                let Some(raw) = e3d_model::transform::world_matrix(&el).ok()
+                    .and_then(|world| transform_local_bounds(&world, lo, hi)) else {
+                    errors.push("opening_transform_failed");
+                    continue;
+                };
+                if let Some(clipped) = clip_negative_to_host(&raw, &bounds) {
+                    items.push((id, noun, clipped));
+                }
+            }
+            (items, errors)
+        }).await;
+        match computed {
+            Ok((items, errors)) => {
+                entries.extend(items);
+                for reason in errors {
+                    *result.gaps.entry(reason).or_default() += 1;
+                }
+            }
+            Err(_) => *result.gaps.entry("opening_load_failed").or_default() += count,
+        }
     }
+    result.entries = Arc::new(entries);
+    result
+}
+
+type LocalBounds = ([f64; 3], [f64; 3]);
+
+// Ok(None) is reserved for known, intentional size exclusions.
+fn negative_local_bounds(el: &e3d_io::db_element::DbElement, noun: &str) -> Result<Option<LocalBounds>, ()> {
+    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
+    const MAX_CYL_DIAM_MM: f64 = 6000.0;
+    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
+    let dimension = |key: &str| {
+        el.get_double(key).map_err(|_| ())?.filter(|v| v.is_finite()).ok_or(())
+    };
+    let bounds = match noun {
+        "NBOX" => {
+            let (x, y, z) = (dimension("XLEN")?, dimension("YLEN")?, dimension("ZLEN")?);
+            if x <= 0. || y <= 0. || z <= 0. { return Err(()); }
+            if x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM { return Ok(None); }
+            let half = [x, y, z].map(|v| v.min(MAX_PUNCH_DEPTH_MM) * 0.5);
+            (half.map(|v| -v), half)
+        }
+        "NCYL" => {
+            let (d, h) = (dimension("DIAM")?, dimension("HEIG")?.abs());
+            if d <= 0. || h <= 0. { return Err(()); }
+            if d > MAX_CYL_DIAM_MM { return Ok(None); }
+            let half = [d * 0.5, d * 0.5, h.min(MAX_PUNCH_DEPTH_MM) * 0.5];
+            (half.map(|v| -v), half)
+        }
+        "NXTR" => {
+            let h = dimension("HEIG")?.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
+            if h == 0. { return Err(()); }
+            let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for lp in el.members().map_err(|_| ())? {
+                for vert in lp.members().map_err(|_| ())? {
+                    let [x, y, _] = vert.get_position("POS").map_err(|_| ())?.ok_or(())?;
+                    if !x.is_finite() || !y.is_finite() { return Err(()); }
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+            if x1 <= x0 || y1 <= y0 { return Err(()); }
+            if x1 - x0 > MAX_OPENING_SPAN_MM || y1 - y0 > MAX_OPENING_SPAN_MM { return Ok(None); }
+            ([x0, y0, 0.0f64.min(h)], [x1, y1, 0.0f64.max(h)])
+        }
+        _ => return Err(()),
+    };
+    Ok(Some(bounds))
 }
 
 fn clip_negative_to_host(neg: &Aabb, host: &Aabb) -> Option<Aabb> {
@@ -1682,7 +1871,7 @@ fn transform_local_bounds(world: &glam::DMat4, lmin: [f64; 3], lmax: [f64; 3]) -
         for &y in &[lmin[1], lmax[1]] {
             for &z in &[lmin[2], lmax[2]] {
                 let p = world.transform_point3(glam::DVec3::new(x, y, z));
-                if !p.is_finite() {
+                if !p.is_finite() || !p.as_vec3().is_finite() {
                     return None;
                 }
                 mins[0] = mins[0].min(p.x as f32);
@@ -1706,6 +1895,7 @@ pub(crate) struct SpatialSnapshot {
     pub ready: bool,
     pub warnings: Vec<String>,
     pub tube_read_failed: bool,
+    pub opening_gaps: std::collections::BTreeMap<&'static str, usize>,
 }
 
 /// 读取一次完整的空间快照（`GLOBAL_AABB_TREE` + 负几何孔洞 + 隐式管身并集盒 + 设备并集盒）。
@@ -1716,6 +1906,7 @@ pub(crate) async fn load_spatial_snapshot_with_host(
     load_all_nouns: bool,
 ) -> Arc<SpatialSnapshot> {
     let mut warnings = Vec::new();
+    let mut opening_gaps = Default::default();
     let wanted_nouns = if load_all_nouns { None } else { all_nouns(rules) };
     let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
@@ -1732,7 +1923,8 @@ pub(crate) async fn load_spatial_snapshot_with_host(
     } else if rules_need_negative_openings(rules) {
         let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
         let neg_openings = load_negative_openings_with_host(host, Arc::clone(&attrs)).await;
-        for (refno, noun, aabb) in neg_openings.iter() {
+        opening_gaps = neg_openings.gaps;
+        for (refno, noun, aabb) in neg_openings.entries.iter() {
             if !existing.contains(refno)
                 && wanted_nouns.as_ref().is_none_or(|set| set.contains(noun))
             {
@@ -1777,7 +1969,7 @@ pub(crate) async fn load_spatial_snapshot_with_host(
         (entries, HashMap::new())
     };
 
-    Arc::new(SpatialSnapshot { entries, tubes, equipment, tree_state, ready, warnings, tube_read_failed, })
+    Arc::new(SpatialSnapshot { entries, tubes, equipment, tree_state, ready, warnings, tube_read_failed, opening_gaps })
 }
 
 /// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
@@ -1826,6 +2018,9 @@ pub(crate) async fn run_with_snapshot_with_host(
     }
     warnings.extend(snapshot.warnings.iter().cloned());
     let tree_state = snapshot.tree_state.clone();
+    let ready = snapshot.ready;
+    let tube_failed = snapshot.tube_read_failed;
+    let opening_gaps = snapshot.opening_gaps.clone();
 
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
     let tag_attrs = Arc::clone(&attrs);
@@ -1881,9 +2076,34 @@ pub(crate) async fn run_with_snapshot_with_host(
     };
     let mut results: Vec<RuleResultJson> = raws
         .into_iter()
-        .map(|raw| finalize(raw, exact.as_ref()))
+        .map(|raw| {
+            let fallback = precise::ExactMap::new();
+            let map = if precise_mode { Some(exact.as_ref().unwrap_or(&fallback)) } else { None };
+            let needs_openings = rules_need_negative_openings(&[&raw.rule]);
+            let needs_tube = raw.rule.source.include_tube_union
+                || matches!(raw.rule.target, TargetSpec::Set(spec) if spec.include_tube_union)
+                || matches!(raw.rule.target, TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_));
+            let mut row = finalize_with_limit(raw, map, if options.keep_all_findings { usize::MAX } else { MAX_VIOLATIONS_PER_RULE });
+            if !ready { row.assessment.unavailable("tree_not_ready", row.violation_total); }
+            if needs_openings {
+                row.assessment.mark_opening_gaps(&opening_gaps, row.violation_total);
+            }
+            if tube_failed && needs_tube {
+                row.assessment.unavailable("tube_read_failed", row.violation_total);
+            }
+            row
+        })
         .collect();
 
+    let precise_status = if precise_status == Some("full")
+        && results
+            .iter()
+            .any(|r| r.precise.as_ref().is_some_and(|s| s.unavailable > 0))
+    {
+        Some("partial")
+    } else {
+        precise_status
+    };
     let reported: Vec<RefU64> = results
         .iter()
         .flat_map(|r| r.violations.iter())

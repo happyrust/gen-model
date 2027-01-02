@@ -18,9 +18,8 @@ use super::orchestrator::{
 };
 use super::store::{CheckRunFinding, CheckRunRecord, CheckRunStatus};
 use super::{
-    ConeExpansionRadii, ElementAttributes, Item, MAX_VIOLATIONS_PER_RULE, RuleSpec,
-    expand_anisotropic, resolve_effective_insulation_mm, rule_cone_radii_mm,
-    rule_supports_dirty_cone_filter, rule_uses_insulation_expansion,
+    ConeExpansionRadii, ElementAttributes, Item, RuleSpec, expand_anisotropic,
+    rule_cone_radii_mm, rule_supports_dirty_cone_filter, rule_uses_insulation_expansion,
 };
 
 /// 默认脏锥占比回退阈值：脏锥内空间物项超过全量 30% 时直接回退全量重算。
@@ -166,7 +165,9 @@ pub fn check_baseline_compatibility(
     if baseline.status != CheckRunStatus::Completed {
         return Err(format!("baseline_status_not_completed:{}", baseline.status.as_str()));
     }
-    if baseline.rule_pack_checksum.as_deref() != Some(active_pack.checksum.as_str()) {
+    if baseline.rule_pack_revision != active_pack.revision
+        || baseline.rule_pack_checksum.as_deref() != Some(active_pack.checksum.as_str())
+    {
         return Err("rule_pack_checksum_changed".to_string());
     }
     let base_engines: BTreeSet<String> = baseline.engines.iter().cloned().collect();
@@ -181,6 +182,18 @@ pub fn check_baseline_compatibility(
         != normalized_string_set(plan.scope_raw.as_deref())
     {
         return Err("scope_mismatch".to_string());
+    }
+    if !baseline.reusable_coverage() {
+        return Err("baseline_coverage_incomplete".into());
+    }
+    if baseline.bran_refno != plan.bran_refno.map(|v| v.to_pdms_str())
+        || baseline.attr_refnos
+            != plan
+                .attr_refnos
+                .as_ref()
+                .map(|ids| ids.iter().map(|v| v.to_pdms_str()).collect())
+    {
+        return Err("ordered_scope_mismatch".into());
     }
     if baseline.precise != plan.precise {
         return Err("precise_mode_mismatch".to_string());
@@ -219,13 +232,13 @@ pub(crate) fn max_observed_insulation_mm(
 ) -> f32 {
     let mut max_mm = 0.0f32;
     for item in entries {
-        let mm = resolve_effective_insulation_mm(item.refno, item.bran_hint, attrs);
+        let mm = crate::geometry::resolved_layer(item.refno, item.bran_hint, attrs).unwrap_or(1000.0);
         if mm.is_finite() && mm > max_mm {
             max_mm = mm;
         }
     }
     for &bran in tubes.keys() {
-        let mm = resolve_effective_insulation_mm(bran, Some(bran), attrs);
+        let mm = crate::geometry::resolved_layer(bran, Some(bran), attrs).unwrap_or(1000.0);
         if mm.is_finite() && mm > max_mm {
             max_mm = mm;
         }
@@ -544,11 +557,11 @@ pub(crate) fn compute_dirty_cone(
 /// 按指纹多重集合比对两次校验结果的增删变统计：`(added, resolved, unchanged)`。
 pub fn diff_finding_fingerprints(baseline: &[CheckRunFinding], current: &[CheckRunFinding]) -> (usize, usize, usize) {
     let mut base_counts: HashMap<&str, usize> = HashMap::with_capacity(baseline.len());
-    for f in baseline {
+    for f in baseline.iter().filter(|f| f.kind == "violation") {
         *base_counts.entry(f.fingerprint.as_str()).or_default() += 1;
     }
     let mut cur_counts: HashMap<&str, usize> = HashMap::with_capacity(current.len());
-    for f in current {
+    for f in current.iter().filter(|f| f.kind == "violation") {
         *cur_counts.entry(f.fingerprint.as_str()).or_default() += 1;
     }
 
@@ -588,8 +601,6 @@ pub struct DeltaMergeOutcome {
     pub added: usize,
     pub resolved: usize,
     pub unchanged: usize,
-    /// 若合并后任一空间规则违规数超过 `MAX_VIOLATIONS_PER_RULE`，上层应回退全量重算。
-    pub merged_rule_cap_exceeded: bool,
 }
 
 /// 纯函数：把基线未受脏锥影响的违规与增量新算违规合并，重排 `seq` 并计算 `(added, resolved, unchanged)`。
@@ -642,18 +653,13 @@ pub fn merge_delta_findings(
         f.seq = idx as i64;
     }
 
-    let mut spatial_rule_counts: HashMap<&str, usize> = HashMap::new();
-    for f in &merged {
-        if f.engine == ENGINE_SPATIAL {
-            *spatial_rule_counts.entry(f.rule_id.as_str()).or_default() += 1;
-        }
-    }
-    let merged_rule_cap_exceeded = spatial_rule_counts
-        .values()
-        .any(|&c| c > MAX_VIOLATIONS_PER_RULE);
-
     let (added, resolved, unchanged) = diff_finding_fingerprints(baseline_findings, &merged);
-    DeltaMergeOutcome { findings: merged, added, resolved, unchanged, merged_rule_cap_exceeded, }
+    DeltaMergeOutcome {
+        findings: merged,
+        added,
+        resolved,
+        unchanged,
+    }
 }
 
 /// 增量重算与全量重算的指纹等价对拍报告。
@@ -1031,6 +1037,7 @@ mod tests {
         })
         .unwrap();
         let mut baseline = CheckRunRecord {
+            bran_refno: None, attr_refnos: None,
             run_id: "rc-base-1".to_string(),
             project: "AMS".to_string(),
             mdb: "/ALL".to_string(),
@@ -1044,7 +1051,7 @@ mod tests {
             respect_scope: false,
             readiness_status: ReadinessStatus::Passed,
             watermarks: Vec::new(),
-            summary: CheckRunSummary::default(),
+            summary: CheckRunSummary { details_complete: true, ..Default::default() },
             warnings: Vec::new(),
             error: None,
             rule_pack_revision: 0,
@@ -1056,7 +1063,41 @@ mod tests {
             finished_at: None,
             elapsed_ms: 10,
         };
+        assert_eq!(
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).unwrap_err(),
+            "baseline_coverage_incomplete"
+        );
+        baseline.summary.rule_results.push(crate::coverage::RuleReport {
+            assessment: crate::coverage::Assessment::new(crate::coverage::Coverage::checked("source", 1), "", 0, 0),
+            ..Default::default()
+        });
+        baseline.summary.rules_run = 1;
+        assert!(!baseline.reusable_coverage());
+        assert_eq!(
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).unwrap_err(),
+            "baseline_coverage_incomplete"
+        );
+        baseline.summary.geometry_coverage_version = crate::store::GEOMETRY_COVERAGE_VERSION;
         assert!(check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).is_ok());
+        let mut stats = crate::store::DeltaRunStats {
+            baseline_run_id: Some(baseline.run_id.clone()), resolved: 3, ..Default::default()
+        };
+        stats.verify_comparison(&baseline.summary);
+        assert!(stats.comparable);
+        assert_eq!(stats.resolved, 3);
+        let mut incomplete = baseline.summary.clone();
+        incomplete.rule_results[0].assessment.coverage.reason("opening_db_unavailable", 1);
+        stats.verify_comparison(&incomplete);
+        assert!(!stats.comparable);
+        assert_eq!(stats.resolved, 0);
+        baseline.attr_refnos = Some(vec!["1/3".into(), "1/2".into()]);
+        let mut ordered = plan.clone();
+        ordered.attr_refnos = Some(vec![RefU64::from_two_nums(1, 2), RefU64::from_two_nums(1, 3)]);
+        assert_eq!(
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &ordered, None, &pack).unwrap_err(),
+            "ordered_scope_mismatch"
+        );
+        baseline.attr_refnos = None;
         assert_eq!(
             check_baseline_compatibility(&baseline, "AMS", "/PIPING", "1516", &plan, None, &pack).unwrap_err(),
             "baseline_mdb_mismatch"
@@ -1104,6 +1145,7 @@ mod tests {
         store.apply_schema().await.unwrap();
         let make_run = |id: &str, proj: &str, mdb: &str, ns: &str, status: CheckRunStatus, ts: &str| {
             CheckRunRecord {
+                bran_refno: None, attr_refnos: None,
                 run_id: id.to_string(),
                 project: proj.to_string(),
                 mdb: mdb.to_string(),
@@ -1117,7 +1159,7 @@ mod tests {
                 respect_scope: false,
                 readiness_status: ReadinessStatus::Passed,
                 watermarks: Vec::new(),
-                summary: CheckRunSummary::default(),
+                summary: CheckRunSummary { details_complete: true, ..Default::default() },
                 warnings: Vec::new(),
                 error: None,
                 rule_pack_revision: 1,
@@ -1164,6 +1206,7 @@ mod tests {
         delta.status = CheckRunStatus::Completed;
         delta.parent_run_id = Some(latest.run_id.clone());
         delta.delta_stats = Some(DeltaRunStats {
+            comparable: true,
             baseline_run_id: Some(latest.run_id.clone()),
             changed_count: 2,
             seed_count: 4,

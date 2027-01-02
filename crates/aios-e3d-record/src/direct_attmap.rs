@@ -304,7 +304,8 @@ fn coerce(value: &DescriptorValue, declared: AttrSemanticType) -> Option<NamedAt
 }
 
 /// 词哈希 → 词字符串。
-fn word_text(raw: u32, decoded: Option<&str>) -> String {
+/// Canonical persisted text of an E3D WORD, including zero and unknown codes.
+pub fn word_text(raw: u32, decoded: Option<&str>) -> String {
     if let Some(text) = decoded {
         return normalize_text(text);
     }

@@ -44,8 +44,10 @@
     {
       "to": 726,
       "rollback": true,
+      "task_state": "succeeded",
       "expect_intent": "reinitialize",
       "expect_reinit_trigger": "rollback",
+      "records_equal_to_step": 725,
       "records_present": ["24384/24776", "24384/23257"],
       "timeout_secs": 300
     },

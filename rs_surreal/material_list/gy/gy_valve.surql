@@ -47,6 +47,7 @@ DEFINE FUNCTION fn::get_valve_param($catr:record, $param_name:string) {
 
 remove function fn::gy_valve;
 DEFINE FUNCTION fn::gy_valve($pes: array<record>) {
+    fn::require_room_reference();
     return select 
         fn::pe_to_refno(id) as id,
         fn::remove_name_first_char(fn::default_name(id)?:'') as valv_name, // 阀门位号

@@ -55,6 +55,8 @@ enum Action {
         use_current_epoch: bool,
         hold: bool,
     },
+    RequestModel { mixed: bool, floor: Option<i32> },
+    DispatchDataOnly,
     AdoptStaleRows,
     TogglePause,
     TagNodeOrigin(DbTarget),
@@ -81,6 +83,7 @@ enum Action {
     BeginStartupRooms,
     SettleStartupRooms,
     InstallDesiManifestAndEnqueue,
+    OverlayWholeModel,
 }
 
 impl Action {
@@ -107,6 +110,8 @@ impl Action {
                 if reinit { "Reinitialize" } else { "ApplyWindow" }
             ),
             Self::AdoptStaleRows => "adopt_stale_rows(active_epoch)".to_owned(),
+            Self::RequestModel { mixed, floor } => format!("request_model(mixed={mixed}, floor={floor:?})"),
+            Self::DispatchDataOnly => "next_dispatch(model_enabled=false)".to_owned(),
             Self::TogglePause => "toggle_pause()".to_owned(),
             Self::TagNodeOrigin(db) => format!("tag_node_origin({})", db.dbnum()),
             Self::NextDispatch { link_open } => {
@@ -136,6 +141,7 @@ impl Action {
             Self::SettleStartupReconcile => "settle_startup_reconcile()".to_owned(),
             Self::BeginStartupRooms => "begin_startup_rooms()".to_owned(),
             Self::SettleStartupRooms => "settle_startup_rooms()".to_owned(),
+            Self::OverlayWholeModel => "enqueue(ModelOnly, floor=0, epoch=0)".to_owned(),
             Self::InstallDesiManifestAndEnqueue => {
                 "install_manifest([Design]) + enqueue(db=7997, end_sesno=1, current_epoch)".to_owned()
             }
@@ -149,6 +155,7 @@ struct CanonicalQueueRow {
     phase: &'static str,
     epoch_id: u64,
     intent: &'static str,
+    model_start_sesno: Option<i32>,
     state: &'static str,
     start_sesno: i32,
     end_sesno: i32,
@@ -216,6 +223,7 @@ impl ModelHarness {
                 phase: r.phase,
                 epoch_id: r.epoch_id,
                 intent: r.intent,
+                model_start_sesno: r.model_start_sesno,
                 state: r.state,
                 start_sesno: r.start_sesno,
                 end_sesno: r.end_sesno,
@@ -312,7 +320,7 @@ impl ModelHarness {
                     } else {
                         BatchIntent::ApplyWindow
                     },
-                    model_start_sesno: if reinit { Some(0) } else { None },
+                    model_start_sesno: None,
                     path: PathBuf::from(format!("P/db{}", db.dbnum())),
                     file_name: format!("db{}", db.dbnum()),
                     applied_sesno: 0,
@@ -329,6 +337,59 @@ impl ModelHarness {
                         .enqueue(&found, hold, "2026-12-07T00:00:00Z", || {
                             self.next_task_id()
                         });
+            }
+            Action::RequestModel { mixed, floor } => {
+                let found = DiscoveredBatch {
+                    project: "P".to_owned(),
+                    dbnum: DESI_DB,
+                    db_type: "DESI".to_owned(),
+                    phase: DataPhase::Design,
+                    epoch_id: 0,
+                    intent: if mixed { BatchIntent::ApplyWindow } else { BatchIntent::ModelOnly },
+                    model_start_sesno: floor,
+                    path: PathBuf::from(format!("P/db{DESI_DB}")),
+                    file_name: format!("db{DESI_DB}"),
+                    applied_sesno: if mixed { 1 } else { 2 },
+                    file_latest_sesno: 2,
+                    previous_observed_sesno: 1,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                    reinit_requested: false,
+                    regen_roots: Vec::new(),
+                    catalogue_stamps: Default::default(),
+                };
+                let _ = self.plane.enqueue(&found, false, "t", || self.next_task_id());
+                for queued in before_queue.iter().filter(|r| r.dbnum == DESI_DB
+                    && r.state != "running" && r.epoch_id != 0)
+                {
+                    if !self.plane.snapshot().iter().any(|r| r.dbnum == DESI_DB
+                        && r.state != "running" && r.epoch_id == queued.epoch_id
+                        && r.phase == queued.phase)
+                    {
+                        return Err("ModelMergeKeepsDataEpoch: a model request detached a data row".to_owned());
+                    }
+                }
+                let required = floor.unwrap_or(0);
+                if !self.plane.snapshot().iter().any(|row| {
+                    row.dbnum == DESI_DB && row.end_sesno >= 2
+                        && row.model_start_sesno.is_some_and(|start| start <= required)
+                }) {
+                    return Err(format!("ModelRequestPreserved: missing floor {required} at 2"));
+                }
+            }
+            Action::DispatchDataOnly => {
+                let (outcome, _) = self.plane.next_dispatch_with_model_stage(
+                    true, &LinkGateState::Open, |_| false, false, || self.next_task_id(),
+                );
+                if let DispatchOutcome::Frozen { job, .. } = outcome {
+                    if job.has_model_request() {
+                        return Err("ModelGate: dispatched model work while disabled".to_owned());
+                    }
+                } else if before_queue.iter().all(|row| row.state != "running")
+                    && before_queue.iter().any(|row| row.intent == "apply_window")
+                {
+                    return Err("ModelGate: blocked a runnable data window".to_owned());
+                }
             }
             Action::AdoptStaleRows => {
                 let _ = self.plane.adopt_stale_rows(before_init.epoch_id);
@@ -382,8 +443,7 @@ impl ModelHarness {
                             job.dbnum, job.epoch_id, before_init.epoch_id
                         ));
                     }
-                    if job.epoch_id != 0
-                        && before_init.current_phase == Some("meta")
+                    if before_init.current_phase == Some("meta")
                         && job.phase == DataPhase::Design
                     {
                         return Err(format!(
@@ -391,13 +451,13 @@ impl ModelHarness {
                             job.dbnum
                         ));
                     }
-                    if before_init.model_in_flight && job.epoch_id != 0 {
+                    if before_init.model_in_flight {
                         return Err(format!(
                             "GatesEnforcedOnDispatch violated: dispatched dbnum={} while model_in_flight=true",
                             job.dbnum
                         ));
                     }
-                    if before_gate && job.phase != DataPhase::Meta && job.epoch_id != 0 {
+                    if before_gate && job.phase != DataPhase::Meta {
                         return Err(format!(
                             "GatesEnforcedOnDispatch violated: dispatched {:?} dbnum={} while room_resident_gate active",
                             job.phase, job.dbnum
@@ -515,6 +575,41 @@ impl ModelHarness {
             Action::SettleStartupRooms => {
                 self.plane.settle_startup_rooms();
             }
+            Action::OverlayWholeModel => {
+                let found = DiscoveredBatch {
+                    project: "P".to_owned(),
+                    dbnum: DESI_DB,
+                    db_type: "DESI".to_owned(),
+                    phase: DataPhase::Design,
+                    epoch_id: 0,
+                    intent: BatchIntent::ModelOnly,
+                    model_start_sesno: Some(0),
+                    path: PathBuf::from(format!("P/db{DESI_DB}")),
+                    file_name: format!("db{DESI_DB}"),
+                    applied_sesno: 1,
+                    file_latest_sesno: 1,
+                    previous_observed_sesno: 1,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                    reinit_requested: false,
+                    regen_roots: Vec::new(),
+                    catalogue_stamps: Default::default(),
+                };
+                let _ = self.plane.enqueue(&found, false, "t", || self.next_task_id());
+                let snapshot = self.plane.snapshot();
+                let queued = snapshot.iter().find(|r| r.dbnum == DESI_DB && r.state == "queued")
+                    .ok_or("WholeModelPreserved: model request vanished")?;
+                if queued.model_start_sesno != Some(0) {
+                    return Err("WholeModelPreserved: whole-library floor lost".into());
+                }
+                if let Some(prior) = before_queue.iter()
+                    .find(|r| r.dbnum == DESI_DB && r.state == "queued" && r.epoch_id != 0)
+                    && (queued.epoch_id != prior.epoch_id || queued.phase != prior.phase
+                        || queued.intent != prior.intent)
+                {
+                    return Err("EpochGatePreserved: overlay changed a gated row".into());
+                }
+            }
             Action::InstallDesiManifestAndEnqueue => {
                 let epoch_id = before_init.epoch_id;
                 let _ = self
@@ -546,6 +641,26 @@ impl ModelHarness {
                         });
             }
         }
+        if !matches!(action, Action::Finish(DbTarget::Desi))
+            && before_queue.iter().any(|r| r.dbnum == DESI_DB && r.model_start_sesno == Some(0))
+            && !self.plane.snapshot().iter().any(|r| r.dbnum == DESI_DB
+                && r.model_start_sesno == Some(0))
+        {
+            return Err("WholeModelPreserved: request disappeared before completion".into());
+        }
+        // 每一步都核对仍未执行的模型范围。仅完成运行行可消耗该行的请求。
+        for row in before_queue.iter().filter(|row| row.dbnum == DESI_DB) {
+            let Some(floor) = row.model_start_sesno else { continue };
+            if row.state == "running" && matches!(action, Action::Finish(DbTarget::Desi)) {
+                continue;
+            }
+            if !self.plane.snapshot().iter().any(|next| {
+                next.dbnum == row.dbnum && next.end_sesno >= row.end_sesno
+                    && next.model_start_sesno.is_some_and(|start| start <= floor)
+            }) {
+                return Err(format!("ModelRequestPreserved: lost model range {floor}..{}", row.end_sesno));
+            }
+        }
         Ok(())
     }
 }
@@ -555,7 +670,7 @@ fn check_two_row_cap(harness: &ModelHarness) -> Result<(), String> {
     for db in [META_DB, DESI_DB] {
         let queued = snap
             .iter()
-            .filter(|r| r.dbnum == db && r.state == "queued")
+            .filter(|r| r.dbnum == db && r.state != "running")
             .count();
         let running = snap
             .iter()
@@ -715,6 +830,68 @@ fn bmc_phase_barrier_and_epoch_isolation() {
             acts.push(Action::ReleaseRoomResidentGate);
             acts.push(Action::BeginFullModel);
             acts.push(Action::EndFullModel);
+            acts
+        },
+        check_two_row_cap,
+    );
+}
+
+#[test]
+fn bmc_zero_epoch_model_requests_respect_an_active_data_phase() {
+    run_bmc(
+        "bmc_zero_epoch_model_requests_respect_an_active_data_phase",
+        true, 7, 3000,
+        |h| {
+            let init = h.plane.initialization_snapshot();
+            if init.epoch_id == 0 {
+                return vec![Action::BeginDiscovery];
+            }
+            if init.phases.is_empty() {
+                return vec![Action::InstallManifest {
+                    has_meta: true, has_desi: true, held: false, meta_blocker: false,
+                }];
+            }
+            let mut acts = vec![
+                Action::RequestModel { mixed: false, floor: Some(0) },
+                Action::RequestModel { mixed: false, floor: Some(1) },
+                Action::NextDispatch { link_open: true },
+            ];
+            for db in [DbTarget::Desi, DbTarget::Meta] {
+                acts.push(Action::Enqueue {
+                    db, reinit: false, end_sesno: 2, use_current_epoch: true, hold: false,
+                });
+            }
+            acts
+        },
+        check_two_row_cap,
+    );
+}
+
+#[test]
+fn bmc_model_request_survives_data_coverage_and_stage_changes() {
+    run_bmc(
+        "bmc_model_request_survives_data_coverage_and_stage_changes",
+        true, 7, 3000,
+        |h| {
+            let mut acts = vec![
+                Action::Enqueue { db: DbTarget::Desi, reinit: true, end_sesno: 2, use_current_epoch: false, hold: false },
+                Action::RequestModel { mixed: false, floor: None },
+                Action::RequestModel { mixed: false, floor: Some(1) },
+                Action::RequestModel { mixed: true, floor: Some(0) },
+                Action::RequestModel { mixed: true, floor: Some(1) },
+                Action::NextDispatch { link_open: true },
+                Action::DispatchDataOnly,
+                Action::RetireCoveredWindow(DbTarget::Desi),
+            ];
+            for end_sesno in [1, 2] {
+                acts.push(Action::Enqueue {
+                    db: DbTarget::Desi, reinit: false, end_sesno, use_current_epoch: false, hold: false,
+                });
+            }
+            if h.plane.snapshot().iter().any(|r| r.state == "running") {
+                acts.push(Action::RecordFrozenEnd { db: DbTarget::Desi, new_end: 2 });
+                acts.push(Action::Finish(DbTarget::Desi));
+            }
             acts
         },
         check_two_row_cap,
@@ -932,4 +1109,283 @@ fn bmc_retire_covered_window_keeps_phase_in_sync() {
             Ok(())
         },
     );
+}
+
+#[test]
+fn bmc_whole_model_preserves_the_window_and_epoch_until_dispatch() {
+    run_bmc(
+        "bmc_whole_model_preserves_the_window_and_epoch_until_dispatch",
+        true,
+        8,
+        5000,
+        |h| {
+            let init = h.plane.initialization_snapshot();
+            let rows = h.plane.snapshot();
+            let mut acts = vec![Action::OverlayWholeModel];
+            if init.epoch_id < 2 {
+                acts.push(Action::BeginDiscovery);
+            }
+            if init.epoch_id > 0 {
+                if init.status == "discovering" {
+                    acts.push(Action::InstallDesiManifestAndEnqueue);
+                    acts.push(Action::InstallManifest {
+                        has_meta: true, has_desi: true, held: false, meta_blocker: true,
+                    });
+                }
+                acts.push(Action::AdoptStaleRows);
+                if !rows.iter().any(|r| r.state == "running") {
+                    acts.push(Action::Enqueue {
+                        db: DbTarget::Desi, reinit: false, end_sesno: 2,
+                        use_current_epoch: true, hold: false,
+                    });
+                    acts.push(Action::RetireCoveredWindow(DbTarget::Desi));
+                }
+            }
+            if rows.iter().any(|r| r.state == "queued") {
+                acts.push(Action::NextDispatch { link_open: true });
+            }
+            if rows.iter().any(|r| r.state == "running") {
+                acts.push(Action::RecordFrozenEnd { db: DbTarget::Desi, new_end: 2 });
+                acts.push(Action::Finish(DbTarget::Desi));
+            }
+            acts
+        },
+        check_two_row_cap,
+    );
+}
+
+#[test]
+fn bmc_verified_yield_keeps_model_floor_and_contiguous_data() {
+    let mut paths=0;
+    for floor in [None,Some(0),Some(1)] {
+        for queued in [None,Some(0),Some(1)] {
+            for advanced in [3,4] {
+                let h=ModelHarness::new(true);
+                let found=DiscoveredBatch {
+                    project:"P".into(),dbnum:DESI_DB,db_type:"DESI".into(),phase:DataPhase::Design,
+                    epoch_id:0,intent:BatchIntent::ApplyWindow,model_start_sesno:floor,
+                    path:PathBuf::from("P/db7997"),file_name:"db7997".into(),applied_sesno:1,
+                    file_latest_sesno:2,previous_observed_sesno:1,first_pending_sesno_time:None,
+                    file_latest_sesno_time:None,reinit_requested:false,regen_roots:Vec::new(),
+                    catalogue_stamps:std::collections::BTreeMap::from([(6001,1)]),
+                };
+                let _=h.plane.enqueue(&found,false,"t",||h.next_task_id());
+                let first=h.plane.freeze_next(&LinkGateState::Open).0.unwrap();
+                h.plane.record_frozen_source(DESI_DB,true,"obsolete".into());
+                if queued.is_some() {
+                    let next=DiscoveredBatch{model_start_sesno:queued,file_latest_sesno:4,..found.clone()};
+                    let _=h.plane.enqueue(&next,false,"t",||h.next_task_id());
+                }
+                let next=DiscoveredBatch{file_latest_sesno:advanced,..found};
+                let (out,_)=h.plane.enqueue_remainder(&first.task_id,&next,"t",||h.next_task_id());
+                assert_ne!(out.info.task_id,first.task_id);
+                assert_eq!(h.plane.snapshot().len(),2);
+                assert!(h.plane.freeze_next(&LinkGateState::Open).0.is_none());
+                h.plane.finish(DESI_DB);
+                let job=h.plane.freeze_next(&LinkGateState::Open).0.unwrap();
+                assert_eq!(job.start_sesno,2);
+                assert!(job.frozen_source_token.is_none());
+                assert_eq!(job.end_sesno,if queued.is_some(){4}else{advanced});
+                assert_eq!(job.model_start_sesno,floor.into_iter().chain(queued).min());
+                assert_eq!(job.catalogue_stamps.get(&6001),Some(&1));
+                paths+=1;
+            }
+        }
+    }
+    assert_eq!(paths,18);
+}
+
+/// 对实际队列穷举三次发现及其间所有冻结位置，检查退队和冻结吸收。
+#[test]
+fn bmc_model_requirements_survive_data_coverage() {
+    use aios_increment::{
+        BatchControlPlane, BatchIntent, ControlPlaneConfig, DataPhase, DiscoveredBatch,
+        LinkGateState, AppliedWatermark, RegenRoot,
+    };
+    let mut checked = 0;
+    for code in 0..125 {
+        for split in 1..=3 {
+            let cp = BatchControlPlane::new(ControlPlaneConfig {
+                startup_autorun: true,
+                ..Default::default()
+            });
+            let mut full = false;
+            let mut explicit = false;
+            let mut earliest = None;
+            let mut running = None;
+            for i in 0..3 {
+                let kind = code / 5_i32.pow(i) % 5;
+                let intent = if kind == 0 {
+                    BatchIntent::ApplyWindow
+                } else {
+                    BatchIntent::ModelOnly
+                };
+                let floor = match kind {
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => None,
+                };
+                full |= kind == 1 || kind == 4;
+                explicit |= kind == 3;
+                if kind == 2 {
+                    earliest = Some(1);
+                }
+                let found = DiscoveredBatch {
+                    project: "P".into(),
+                    dbnum: 7997,
+                    db_type: "DESI".into(),
+                    phase: DataPhase::Design,
+                    epoch_id: 0,
+                    intent,
+                    model_start_sesno: floor,
+                    path: "f".into(),
+                    file_name: "f".into(),
+                    applied_sesno: 2,
+                    file_latest_sesno: if kind == 0 { 3 } else { 2 },
+                    previous_observed_sesno: 2,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                    reinit_requested: false,
+                    regen_roots: if kind == 3 {
+                        vec![RegenRoot {
+                            refno: "24381/1".into(),
+                            noun: "EQUI".into(),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    catalogue_stamps: if kind == 3 {
+                        [(7000, 12)].into_iter().collect()
+                    } else {
+                        Default::default()
+                    },
+                };
+                let (outcome, _) = cp.enqueue(&found, false, "now", || format!("task-{i}"));
+                if running.is_none() && (full || explicit || earliest.is_some()) {
+                    let applied = AppliedWatermark {
+                        dbnum: 7997,
+                        initialized: true,
+                        owner_project: "P".into(),
+                        db_type: "DESI".into(),
+                        file_path: "f".into(),
+                        applied_sesno: 3,
+                    };
+                    assert!(
+                        !cp.retire_covered_window(&outcome.info.task_id, &applied).0,
+                        "retired code={code} split={split} i={i}"
+                    );
+                }
+                if i + 1 == split {
+                    running = cp.freeze_next(&LinkGateState::Open).0;
+                }
+            }
+            let mut job = running.unwrap_or_else(|| panic!("missing code={code} split={split}"));
+            let (absorbed, _) = cp.record_frozen_end(7997, 3, None);
+            job.apply_frozen_end(3, &absorbed);
+            cp.finish(7997);
+            let next = cp.freeze_next(&LinkGateState::Open).0;
+            let jobs = [Some(job), next];
+            let has = |p: fn(&aios_increment::FrozenBatch) -> bool| jobs.iter().flatten().any(p);
+            if full {
+                assert!(
+                    has(|j| j.model_start_sesno == Some(0)),
+                    "full code={code} split={split} {jobs:?}"
+                );
+            } else if earliest.is_some() {
+                assert!(
+                    has(|j| j.model_start_sesno == Some(1)),
+                    "floor code={code} split={split} {jobs:?}"
+                );
+            }
+            if explicit {
+                assert!(
+                    has(|j| !j.regen_roots.is_empty() && j.catalogue_stamps.get(&7000) == Some(&12)),
+                    "roots code={code} split={split} {jobs:?}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    println!("[BMC PASS] {checked} ordered queue schedules");
+}
+
+#[test]
+fn bmc_split_remainder_never_discards_unapplied_sessions() {
+    use aios_increment::{
+        BatchControlPlane, BatchIntent, ControlPlaneConfig, DataPhase, DiscoveredBatch,
+        LinkGateState, RegenRoot,
+    };
+    let mut checked = 0;
+    for floor in [None, Some(0), Some(1)] {
+        for committed in 2..=4 {
+            for next in [None, Some(5), Some(6)] {
+                for peer in [false, true] {
+                    let cp = BatchControlPlane::new(ControlPlaneConfig {
+                        startup_autorun: true,
+                        ..Default::default()
+                    });
+                    let request = DiscoveredBatch {
+                        project: "P".into(),
+                        dbnum: 7997,
+                        db_type: "DESI".into(),
+                        phase: DataPhase::Design,
+                        epoch_id: 0,
+                        intent: BatchIntent::ApplyWindow,
+                        model_start_sesno: floor,
+                        path: "f".into(),
+                        file_name: "f".into(),
+                        applied_sesno: 1,
+                        file_latest_sesno: 5,
+                        previous_observed_sesno: 1,
+                        first_pending_sesno_time: None,
+                        file_latest_sesno_time: None,
+                        reinit_requested: false,
+                        regen_roots: Vec::new(),
+                        catalogue_stamps: Default::default(),
+                    };
+                    let _ = cp.enqueue(&request, false, "t", || "initial".into());
+                    let _running = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                    if let Some(target) = next {
+                        let later = DiscoveredBatch {
+                            file_latest_sesno: target,
+                            model_start_sesno: None,
+                            ..request.clone()
+                        };
+                        let _ = cp.enqueue(&later, false, "t", || "later".into());
+                    }
+                    if peer {
+                        let targeted = DiscoveredBatch {
+                            intent: BatchIntent::ModelOnly,
+                            model_start_sesno: Some(5),
+                            regen_roots: vec![RegenRoot {
+                                refno: "24381/1".into(),
+                                noun: "EQUI".into(),
+                            }],
+                            ..request.clone()
+                        };
+                        let _ = cp.enqueue(&targeted, false, "t", || "peer".into());
+                    }
+                    let rest = DiscoveredBatch {
+                        applied_sesno: committed,
+                        ..request
+                    };
+                    let _ = cp.enqueue_remainder(&_running.task_id, &rest, "t", || "tail".into());
+                    cp.finish(7997);
+                    let job = cp
+                        .freeze_next(&LinkGateState::Open)
+                        .0
+                        .expect("unapplied tail");
+                    assert_eq!(job.intent, BatchIntent::ApplyWindow);
+                    assert_eq!(job.start_sesno, committed + 1);
+                    assert_eq!(job.end_sesno, next.unwrap_or(5));
+                    assert_eq!(job.model_start_sesno, floor.or(peer.then_some(5)));
+                    assert_eq!(job.regen_roots.len(), usize::from(peer));
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 54);
+    println!("[BMC PASS] {checked} split-window schedules");
 }

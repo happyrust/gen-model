@@ -972,7 +972,7 @@ impl crate::upgrade_run::Env for SharedEnv {
                 anyhow::bail!("模拟环境起服务超时");
             }
         }
-        crate::stack_cli::run(&self.sh.cfg.root, args, on_line)
+        crate::stack_cli::run_maintenance(&self.sh.cfg.root, args, on_line)
     }
 
     fn backend_busy(&self) -> Option<crate::stack_cli::BusyCheck> {

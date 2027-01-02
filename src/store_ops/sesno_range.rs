@@ -52,6 +52,22 @@ impl SesnoRangeResolver {
         db_type: &str,
         max_sessions: Option<usize>,
     ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
+        let _ = project;
+        self.resolve_window(path, dbnum, file_latest_sesno, skip_cata, db_type, max_sessions, None)
+            .await
+    }
+
+    /// 预览跟随现场文件头。已冻结的批次只消费令牌覆盖的会话，后续保存由下一轮接手。
+    pub(crate) async fn resolve_window(
+        &self,
+        path: &Path,
+        dbnum: u32,
+        file_latest_sesno: i32,
+        skip_cata: bool,
+        db_type: &str,
+        max_sessions: Option<usize>,
+        frozen: Option<&aios_e3d_record::frozen_source::FrozenSource>,
+    ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
         if skip_cata && db_type == "CATA" {
             return Ok(None);
         }
@@ -63,11 +79,19 @@ impl SesnoRangeResolver {
                 Admission::Open { cold_start } => cold_start,
             };
 
-        let _ = project;
         let basic_info = DbFileHeader::read(path)?;
+        let frozen_end = if let Some(source) = frozen {
+            anyhow::ensure!(
+                basic_info.dbnum == source.dbnum() && basic_info.db_type == source.db_type(),
+                "解析窗口时文件身份与冻结源不一致，dbnum={dbnum}"
+            );
+            Some(i32::try_from(source.target_sesno())?)
+        } else {
+            None
+        };
         let chain = session_chain(path)?;
 
-        Ok(Self::build_plan(
+        Self::build_plan(
             &chain,
             path,
             basic_info,
@@ -75,7 +99,8 @@ impl SesnoRangeResolver {
             db_latest_sesno,
             cold_start,
             max_sessions,
-        ))
+            frozen_end,
+        )
     }
 
     /// Convenience when caller already has `DbFileHeader` (watch path).
@@ -102,7 +127,7 @@ impl SesnoRangeResolver {
 
         let _ = project;
         let chain = session_chain(path)?;
-        Ok(Self::build_plan(
+        Self::build_plan(
             &chain,
             path,
             basic_info,
@@ -110,7 +135,8 @@ impl SesnoRangeResolver {
             db_latest_sesno,
             cold_start,
             None,
-        ))
+            None,
+        )
     }
 
     fn build_plan(
@@ -121,14 +147,25 @@ impl SesnoRangeResolver {
         db_latest_sesno: u32,
         cold_start: bool,
         max_sessions: Option<usize>,
-    ) -> Option<SesnoUpdatePlan> {
+        frozen_end: Option<i32>,
+    ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
         let dbnum = basic_info.dbnum as u32;
         let file_latest_sesno = basic_info.latest_sesno() as i32;
         let chain_sesnos: Vec<u32> = chain.iter().map(|stamp| stamp.sesno).collect();
 
         let seek = sesno_plan::seek_from(db_latest_sesno, cold_start);
         let nearest = sesno_plan::nearest_large_sesno(&chain_sesnos, seek).unwrap_or(seek);
-        let full_range = sesno_plan::window(nearest, file_latest_sesno)?;
+        // 文件头可能在冻结后前进。保留现场观察值，先限制执行右端，再按真实会话切预算。
+        let window_end = frozen_end.unwrap_or(file_latest_sesno);
+        if let Some(end) = frozen_end {
+            anyhow::ensure!(
+                end > 0 && end <= file_latest_sesno && chain_sesnos.contains(&(end as u32)),
+                "dbnum={dbnum} 当前会话链无法覆盖冻结右端 {end}，文件最新会话 {file_latest_sesno}"
+            );
+        }
+        let Some(full_range) = sesno_plan::window(nearest, window_end) else {
+            return Ok(None);
+        };
 
         let range = match max_sessions.filter(|limit| *limit > 0) {
             Some(limit) => {
@@ -162,7 +199,7 @@ impl SesnoRangeResolver {
             );
         }
 
-        Some(SesnoUpdatePlan {
+        Ok(Some(SesnoUpdatePlan {
             path: path.to_path_buf(),
             basic_info,
             db_type: db_type.to_string(),
@@ -170,12 +207,65 @@ impl SesnoRangeResolver {
             db_latest_sesno,
             file_latest_sesno,
             cold_start,
-        })
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn plan(
+        sessions: &[u32],
+        applied: u32,
+        latest: u32,
+        frozen: Option<i32>,
+        budget: Option<usize>,
+    ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
+        let chain: Vec<_> = sessions.iter()
+            .map(|&sesno| SessionStamp { sesno, ..Default::default() })
+            .collect();
+        let header = DbFileHeader {
+            dbnum: 8000,
+            db_type: "DESI".into(),
+            latest_session: SessionStamp { sesno: latest, ..Default::default() },
+            ..Default::default()
+        };
+        SesnoRangeResolver::build_plan(
+            &chain, Path::new("ams8000_0001"), header, "DESI", applied, false, budget, frozen,
+        )
+    }
+
+    #[test]
+    fn later_save_does_not_widen_a_frozen_window_or_hide_the_next_save() {
+        let sessions = [728, 729, 730];
+        let batch = plan(&sessions, 728, 730, Some(729), None).unwrap().unwrap();
+        assert_eq!(batch.range, 729..=729);
+        assert_eq!(batch.file_latest_sesno, 730);
+        assert_eq!(batch.basic_info.latest_sesno(), 730);
+        let next = plan(&sessions, 729, 730, Some(730), None).unwrap().unwrap();
+        assert_eq!(next.range, 730..=730);
+        let preview = plan(&sessions, 728, 730, None, None).unwrap().unwrap();
+        assert_eq!(preview.range, 729..=730);
+    }
+
+    #[test]
+    fn frozen_window_limits_the_budget_to_retained_sessions() {
+        let sessions = [2, 76, 77, 91];
+        for (limit, end) in [(None, 77), (Some(0), 77), (Some(1), 76), (Some(2), 77)] {
+            let batch = plan(&sessions, 2, 91, Some(77), limit).unwrap().unwrap();
+            assert_eq!(batch.range, 76..=end);
+            assert_eq!(batch.file_latest_sesno, 91);
+        }
+    }
+
+    #[test]
+    fn frozen_window_rejects_a_rollback_or_a_disappeared_anchor() {
+        assert!(plan(&[728, 729], 728, 729, Some(730), None).is_err());
+        assert!(plan(&[728, 730], 728, 730, Some(729), None).is_err());
+        assert!(plan(&[728, 729, 731], 728, 731, Some(730), Some(1)).is_err());
+    }
+
     #[test]
     fn the_budget_narrows_the_range_but_never_the_observed_file_latest() {
         let source = include_str!("sesno_range.rs");
@@ -260,6 +350,7 @@ mod tests {
         let source = include_str!("../runtime_exec/manual_update.rs");
         let needle = concat!("SesnoRangeResolver::new()");
         let mut sites = 0;
+        let mut frozen_sites = 0;
         let mut cursor = 0;
         while let Some(offset) = source[cursor..].find(needle) {
             let start = cursor + offset;
@@ -269,10 +360,12 @@ mod tests {
                 end += 1;
             }
             let window = &rest[..end];
-            assert!(
-                window.contains(".resolve("),
-                "SesnoRangeResolver::new() 之后应紧跟 .resolve(: {window}"
-            );
+            if window.contains(".resolve_window(") {
+                frozen_sites += 1;
+                assert!(window.contains("cand.frozen.as_ref()"), "执行窗口缺少冻结源: {window}");
+            } else {
+                assert!(window.contains(".resolve("), "预览必须解析完整窗口: {window}");
+            }
             assert!(
                 window.contains("false,"),
                 "生产调用点必须传 skip_cata=false: {window}"
@@ -280,6 +373,7 @@ mod tests {
             sites += 1;
             cursor = start + 1;
         }
+        assert_eq!(frozen_sites, 1, "仅执行路径使用冻结源");
         assert_eq!(sites, 2, "当前应恰有预览与执行两个调用点；数量变化说明有人新增/挪走了窗口解析入口，检查其 skip_cata 取值后更新本钉");
     }
 }

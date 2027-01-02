@@ -89,6 +89,9 @@ pub struct ModelWorkItem {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUpdatePlan {
+    /// 只随冻结工作单传递；旧身份必须等目标根确认后才能退役。
+    #[serde(skip)]
+    pub(crate) transfers: RootTransfers,
     pub work_items: Vec<ModelWorkItem>,
     pub warnings: Vec<String>,
     /// 窗口规划器在 T 端观察到、S 端却不存在、又没被波及的根数（`lazy` 去向）。
@@ -837,6 +840,7 @@ fn build_cata_cascade_plan(
         );
     }
     ModelUpdatePlan {
+        transfers: Default::default(),
         work_items: items.into_values().collect(),
         warnings: Vec::new(),
         lazy_roots: None,
@@ -1095,6 +1099,7 @@ pub(crate) async fn build_model_update_plan_with_policy(
     let room_rebuild_reason =
         (!room_rebuild_reasons.is_empty()).then(|| room_rebuild_reasons.join("; "));
     Ok(ModelUpdatePlan {
+        transfers: Default::default(),
         work_items,
         warnings,
         lazy_roots: None,
@@ -2334,5 +2339,23 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(still_via_index, fallback);
+    }
+}
+
+/// 目标会话中仍存在、但不再独立生成的旧根。未知归属不能当作删除。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RootTransfers {
+    pub(crate) moved: std::collections::BTreeMap<RefnoEnum, RefnoEnum>,
+    pub(crate) unresolved: std::collections::BTreeSet<RefnoEnum>,
+}
+
+impl RootTransfers {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.unresolved.extend(other.unresolved);
+        for (old, new) in other.moved {
+            if self.moved.insert(old, new).is_some_and(|first| first != new) {
+                self.unresolved.insert(old);
+            }
+        }
     }
 }

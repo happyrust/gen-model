@@ -51,6 +51,17 @@ impl std::fmt::Debug for DbTarget {
     }
 }
 
+impl DbTarget {
+    /// 外部库只使用操作者提供的库级账号，不读写站点的 viewer 文件。
+    pub(crate) fn external(addr: String, input: crate::proto::DbMigrationConnect) -> Self {
+        Self { addr, ns: input.ns, db: input.db, user: input.user, pass: input.password }
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        &self.user
+    }
+}
+
 /// 连库不成的各种原因。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DbError {
@@ -137,6 +148,13 @@ async fn http(addr: &str, method: &str, path: &str, headers: &[(&str, String)], 
         Ok(r) => r,
         Err(_) => Err(DbError::Timeout),
     }
+}
+
+/// 与库请求共用有大小和时间上限的 HTTP 传输；只读本站点，不跟随重定向或转发凭据。
+pub(crate) async fn local_get(port: u16, path: &'static str, timeout: Duration, max: usize) -> Result<(u16, Vec<u8>), DbError> {
+    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    let reply = http(&addr.to_string(), "GET", path, &[], &[], timeout, max).await?;
+    Ok((reply.status, reply.body))
 }
 
 fn io_err(e: std::io::Error) -> DbError {
@@ -249,6 +267,9 @@ pub enum Auth {
     Root,
     /// 库级的只读账号。
     Viewer { pass: String },
+    /// 已存在的外部库级账号（迁移源）。
+    ExternalViewer,
+    ExternalOwner,
 }
 
 fn next_id() -> u64 {
@@ -261,8 +282,12 @@ pub async fn rpc(t: &DbTarget, auth: &Auth, sql: &str, vars: Vec<(String, Cbor)>
     let mut headers = vec![("Accept", "application/cbor".to_string()), ("Content-Type", "application/cbor".to_string()), ("surreal-ns", t.ns.clone()), ("surreal-db", t.db.clone())];
     match auth {
         Auth::Root => headers.push(("Authorization", basic(&t.user, &t.pass))),
-        Auth::Viewer { pass } => {
-            headers.push(("Authorization", basic(VIEWER_USER, pass)));
+        Auth::Viewer { .. } | Auth::ExternalViewer | Auth::ExternalOwner => {
+            let authorization = match auth {
+                Auth::Viewer { pass } => basic(VIEWER_USER, pass),
+                _ => basic(&t.user, &t.pass),
+            };
+            headers.push(("Authorization", authorization));
             headers.push(("surreal-auth-ns", t.ns.clone()));
             headers.push(("surreal-auth-db", t.db.clone()));
         }
@@ -315,6 +340,13 @@ fn write_viewer(path: &Path, f: &ViewerFile) -> Result<(), DbError> {
     std::fs::write(path, text).map_err(|e| DbError::Other(format!("写不进 {}：{e}", path.display())))
 }
 
+/// 验收只使用迁移比对时已准备好的只读账号，不能因认证失败而重建账号。
+pub(crate) fn saved_viewer(root: &Path, t: &DbTarget) -> Option<Auth> {
+    let f = read_viewer(&site_paths::db_viewer_json(root))?;
+    (f.user == VIEWER_USER && f.ns == t.ns && f.db == t.db && !f.password.is_empty())
+        .then_some(Auth::Viewer { pass: f.password })
+}
+
 /// 24 位字母数字的随机口令。
 fn random_password() -> Result<String, DbError> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -327,14 +359,8 @@ fn random_password() -> Result<String, DbError> {
 pub async fn viewer(root: &Path, t: &DbTarget, fresh: bool) -> Result<Auth, DbError> {
     let _one_at_a_time = viewer_lock().lock().await;
     let path = site_paths::db_viewer_json(root);
-    if !fresh
-        && let Some(f) = read_viewer(&path)
-        && f.user == VIEWER_USER
-        && f.ns == t.ns
-        && f.db == t.db
-        && !f.password.is_empty()
-    {
-        return Ok(Auth::Viewer { pass: f.password });
+    if !fresh && let Some(auth) = saved_viewer(root, t) {
+        return Ok(auth);
     }
     let password = random_password()?;
     let sql = format!("DEFINE USER OVERWRITE {VIEWER_USER} ON DATABASE PASSWORD {} ROLES VIEWER;", surreal_cbor::string_literal(&password));

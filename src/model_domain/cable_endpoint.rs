@@ -797,7 +797,7 @@ impl CableEndpointCascade {
         }
     }
 
-    /// 跨库引用者（跨库交接的输入，[`crate::fast_model::cross_db_handoff::elements_by_dbnum`]）。
+    /// 跨库引用者（跨库交接的输入，[`crate::model::cross_db_handoff::elements_by_dbnum`]）。
     pub fn foreign_referrer_elements(&self) -> impl Iterator<Item = RefNo> + '_ {
         self.foreign
             .referrers
@@ -1018,7 +1018,7 @@ impl CableEndpointCascade {
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::GenerationRootKind;
-    use crate::fast_model::window_root_plan::{WindowImpact, plan_window_roots};
+    use crate::model::window_root_plan::{WindowImpact, plan_window_roots};
     use aios_core::RefU64;
 
     const DB: u32 = 23584;
@@ -1388,7 +1388,7 @@ mod tests {
             "{line}"
         );
         assert_eq!(
-            crate::fast_model::cross_db_handoff::elements_by_dbnum(cascade.foreign_referrer_elements()),
+            crate::model::cross_db_handoff::elements_by_dbnum(cascade.foreign_referrer_elements()),
             BTreeMap::from([(250176, vec![cable.to_string(), segment.to_string()])])
         );
     }
@@ -1944,7 +1944,7 @@ mod tests {
             index_keys: 1000,
         };
         let roots_t = vec![root(1, "EQUI"), root(2, "CABLE")];
-        let roots_s = vec![crate::fast_model::window_root_plan::PersistedRoot {
+        let roots_s = vec![crate::model::window_root_plan::PersistedRoot {
             refno: e(2),
             noun: "CABLE".into(),
         }];
@@ -1965,8 +1965,8 @@ mod tests {
         use super::*;
         use crate::e3d_direct::direct_store::DirectSchema;
         use crate::model_domain::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
-        use crate::fast_model::window_root_plan::{PersistedRoot, WindowRootSources};
-        use crate::fast_model::e3d_model_service::scan_index;
+        use crate::model::window_root_plan::{PersistedRoot, WindowRootSources};
+        use crate::model::service::scan_index;
         fn zdj7200() -> PathBuf {
             PathBuf::from(
                 std::env::var("AIOS_ZDJ7200_FILE")
@@ -2138,7 +2138,7 @@ mod tests {
                         })
                         .collect();
                 let run = |on: bool| {
-                    let policy = crate::fast_model::window_root_plan::WindowCollectPolicy::from_options()
+                    let policy = crate::model::window_root_plan::WindowCollectPolicy::from_options()
                         .with_cable(on);
                     let sources = WindowRootSources::collect_with_policy(
                         &file,
@@ -2277,7 +2277,7 @@ mod tests {
                             .collect()
                     })
                     .unwrap_or_default();
-                let folded = crate::fast_model::cross_db_handoff::fold_elements_to_roots(
+                let folded = crate::model::cross_db_handoff::fold_elements_to_roots(
                     &libs[&cable_db].owners,
                     &libs[&cable_db].roots,
                     &found,
@@ -2371,7 +2371,7 @@ mod tests {
                     })
                     .unwrap_or_default();
                 assert!(found.contains(extgeo), "假定附着点 {noun} {target} 改动：跨库点查必须直接命中 {extgeo}，实得 {found:?}");
-                let folded = crate::fast_model::cross_db_handoff::fold_elements_to_roots(
+                let folded = crate::model::cross_db_handoff::fold_elements_to_roots(
                     &libs[&cable_db].owners,
                     &libs[&cable_db].roots,
                     &found,
@@ -2450,7 +2450,7 @@ mod tests {
                             .collect()
                     })
                     .unwrap_or_default();
-                let branch_folded = crate::fast_model::cross_db_handoff::fold_elements_to_roots(
+                let branch_folded = crate::model::cross_db_handoff::fold_elements_to_roots(
                     &libs[&cable_db].owners,
                     &libs[&cable_db].roots,
                     &branch_found,
@@ -2509,7 +2509,7 @@ mod tests {
                         })
                         .collect();
                 let run = |on: bool| {
-                    let policy = crate::fast_model::window_root_plan::WindowCollectPolicy::from_options()
+                    let policy = crate::model::window_root_plan::WindowCollectPolicy::from_options()
                         .with_cable(on);
                     let sources = WindowRootSources::collect_with_policy(
                         &file,

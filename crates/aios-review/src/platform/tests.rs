@@ -1125,6 +1125,373 @@ async fn review_route_request(
     (status, json)
 }
 
+#[tokio::test]
+async fn test_draft_screenshot_delete_checks_scope_and_confirmed_references() {
+    with_test_store(async {
+        let form_id = "FORM-SHOT-GUARD";
+        insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
+        let db = test_db().await;
+        let token = s2s_token("JH", "jd");
+        let file_id = format!("review-fixture-{}", uuid::Uuid::new_v4());
+        db.query(
+            "CREATE review_attachment SET file_id = $file_id, form_id = $form, \
+                source_annotation_id = 'draft', file_type = 'file', file_ext = '.png'",
+        ).bind(("file_id", file_id.clone())).bind(("form", form_id.to_string()))
+            .await.unwrap().check().unwrap();
+        let route = format!("/api/review/attachments/{file_id}");
+        let delete = |suffix: &str| {
+            let path = format!("{route}?{suffix}");
+            let token = token.clone();
+            async move {
+                review_route_request(super::super::attachments::routes::<()>(), "DELETE", &path, &token, None).await
+            }
+        };
+        let valid = "form_id=FORM-SHOT-GUARD&source_annotation_id=draft";
+        assert_eq!(delete(valid).await.0, StatusCode::CONFLICT);
+        db.query("UPDATE review_attachment SET file_type = 'annotation_screenshot' WHERE file_id = $id")
+            .bind(("id", file_id.clone())).await.unwrap().check().unwrap();
+        for query in [
+            "source_annotation_id=draft", "form_id=FORM-SHOT-GUARD",
+            "form_id=OTHER&source_annotation_id=draft", "form_id=FORM-SHOT-GUARD&source_annotation_id=other",
+        ] {
+            assert_eq!(delete(query).await.0, StatusCode::CONFLICT, "{query}");
+        }
+        db.query(
+            "CREATE review_records SET form_id = $form, cloud_annotations = \
+             [{ id: 'another', screenshot: { attachmentId: $id } }]",
+        ).bind(("id", file_id.clone())).bind(("form", form_id.to_string()))
+            .await.unwrap().check().unwrap();
+        let (status, result) = delete(valid).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert_eq!(result["operation"], "review.attachments.confirmed_references");
+        db.query("DELETE review_records WHERE form_id = $form;
+                  UPDATE review_tasks SET status = 'approved' WHERE form_id = $form;")
+            .bind(("form", form_id.to_string())).await.unwrap().check().unwrap();
+        assert_eq!(delete(valid).await.0, StatusCode::CONFLICT);
+        assert_eq!(attachment_rows_for_form(form_id).await, vec![file_id.clone()]);
+        db.query("UPDATE review_tasks SET status = 'submitted' WHERE form_id = $form")
+            .bind(("form", form_id.to_string())).await.unwrap().check().unwrap();
+        let (status, result) = delete(valid).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["success"], true);
+        assert!(attachment_rows_for_form(form_id).await.is_empty());
+    }).await;
+}
+
+async fn attachment_rows_for_form(form: &str) -> Vec<String> {
+    take_strings("SELECT VALUE file_id FROM review_attachment WHERE form_id = $form_id", "form_id", form).await
+}
+
+#[tokio::test]
+async fn test_first_save_rolls_back_model_failure_and_preserves_stub() {
+    with_test_store(async {
+        let form_id = "FORM-CREATE-ROLLBACK";
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        let db = test_db().await;
+        db.query("DEFINE INDEX unique_test_model ON TABLE review_form_model FIELDS model_refno UNIQUE;
+            CREATE review_form_model SET form_id = 'unrelated', model_refno = '24381/8';")
+            .await.unwrap().check().unwrap();
+        let body = create_task_body(form_id, "fail", "", &["24381/7", "24381/8"]);
+        let (code, result) = tasks_request("POST", "/api/review/tasks", &designer_token("project-1", "SJ"), Some(body)).await;
+        assert!(code.is_server_error(), "{code}: {result}");
+        assert_eq!(result["success"], false);
+        assert!(active_task_ids(form_id).await.is_empty());
+        assert!(form_model_refnos(form_id).await.is_empty());
+        assert_eq!(form_model_refnos("unrelated").await, vec!["24381/8"]);
+        let form = super::review_form::get_review_form_by_form_id(form_id).await.unwrap().unwrap();
+        assert_eq!(form.status, "blank");
+        let (code, result) = tasks_request(
+            "POST", "/api/review/tasks", &designer_token("project-1", "SJ"),
+            Some(create_task_body(form_id, "retry", "", &["24381/7", "24381/7"])),
+        ).await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(active_task_ids(form_id).await.len(), 1);
+        assert_eq!(form_model_refnos(form_id).await, vec!["24381/7"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn test_first_save_cannot_reopen_deleted_form() {
+    with_test_store(async {
+        let form_id = "FORM-CREATE-DELETED";
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        super::review_form::mark_review_form_deleted(form_id).await.unwrap();
+        let (code, result) = tasks_request(
+            "POST", "/api/review/tasks", &designer_token("project-1", "SJ"),
+            Some(create_task_body(form_id, "deleted", "", &["24381/7"])),
+        ).await;
+        assert!(!code.is_success(), "{result}");
+        assert!(active_task_ids(form_id).await.is_empty());
+        assert!(form_model_refnos(form_id).await.is_empty());
+        let form = super::review_form::get_review_form_by_form_id(form_id).await.unwrap().unwrap();
+        assert_eq!(form.status, "deleted");
+    }).await;
+}
+
+#[tokio::test]
+async fn test_first_save_concurrent_calls_keep_one_active_task() {
+    with_test_store(async {
+        let form_id = "FORM-CREATE-CONCURRENT";
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        let token = designer_token("project-1", "SJ");
+        let body = create_task_body(form_id, "concurrent", "", &["24381/7"]);
+        let (a, b) = tokio::join!(
+            tasks_request("POST", "/api/review/tasks", &token, Some(body.clone())),
+            tasks_request("POST", "/api/review/tasks", &token, Some(body)),
+        );
+        assert!(a.0.is_success() || b.0.is_success(), "{a:?} {b:?}");
+        let ids = active_task_ids(form_id).await;
+        assert_eq!(ids.len(), 1, "{a:?} {b:?}");
+        for (code, response) in [a, b] {
+            if code.is_success() { assert_eq!(response["task"]["id"], ids[0]); }
+            else { assert_eq!(response["success"], false); }
+        }
+        assert_eq!(form_model_refnos(form_id).await, vec!["24381/7"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn test_committed_return_does_not_fail_on_unreadable_details() {
+    with_test_store(async {
+        let form_id = "FORM-RETURN-REFRESH";
+        insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        let task = super::review_form::find_task_by_form_id(form_id).await.unwrap().unwrap();
+        test_db().await.query("CREATE review_attachment SET form_id = $form_id, file_id = 'test', model_refnos = 42")
+            .bind(("form_id", form_id.to_string())).await.unwrap().check().unwrap();
+        let token = s2s_token("JH", "jd");
+        let body = serde_json::json!({
+            "form_id": form_id, "token": token, "action": "return", "comments": "请复核",
+            "next_step": { "assignee_id": "SJ", "name": "SJ", "roles": "sj" }
+        });
+        let (status, reply) = post_sync(body.clone()).await;
+        assert_eq!(history_actions(&task.id).await, vec!["return"]);
+        assert_eq!(status, StatusCode::OK, "{reply:?}");
+        let data = reply.data.unwrap();
+        assert_eq!(data["current_node"], "sj");
+        assert_eq!(data["task_status"], "draft");
+        assert_eq!(data["task_id"], task.id);
+        assert_eq!(data["returned"], true);
+        assert_eq!(data["return_reason"], "请复核");
+        assert_eq!(data["details_unavailable"], true);
+        let (status, query) = post_sync(serde_json::json!({
+            "form_id": form_id, "token": token, "action": "query"
+        })).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{query:?}");
+        assert!(!post_sync(body).await.0.is_success());
+        assert_eq!(history_actions(&task.id).await, vec!["return"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn test_returned_pending_reply_can_be_reviewed_after_resubmission() {
+    with_test_store(async {
+        let form_id = "FORM-RETURN-PENDING";
+        seed_task_with_record(form_id, "jd", "submitted", "pending", "管径复核", None, None, "pending").await;
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        let task = super::review_form::find_task_by_form_id(form_id).await.unwrap().unwrap();
+        let sj = s2s_token("SJ", "sj");
+        let jd = s2s_token("JH", "jd");
+        let apply = |action: &str| serde_json::json!({
+            "formId": form_id, "taskId": task.id, "annotationType": "text",
+            "annotationId": "pending", "action": action, "note": action
+        });
+        let path = "/api/review/annotation-states/apply";
+        let (status, reply) = annotation_state_request("POST", path, &sj, Some(apply("wont_fix"))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["state"]["reviewRound"], 1);
+        for _ in 0..2 {
+            for (action, token, owner, node) in [
+                ("return", &jd, "SJ", "sj"), ("active", &sj, "JH", "jd"),
+            ] {
+                let (status, result) = post_sync(serde_json::json!({
+                    "form_id": form_id, "action": action, "token": token,
+                    "next_step": { "assignee_id": owner, "name": owner, "roles": node }
+                })).await;
+                assert_eq!(status, StatusCode::OK, "{action}: {result:?}");
+                assert_eq!(result.data.unwrap()["current_node"], node);
+            }
+        }
+        let body = serde_json::json!({ "form_id": form_id, "token": jd, "action": "agree" });
+        assert!(!post_verify(body.clone()).await.1.data.unwrap().passed);
+        let (status, decided) = annotation_state_request("POST", path, &jd, Some(apply("agree"))).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["state"]["reviewRound"], 3);
+        assert_eq!(decided["state"]["resolutionStatus"], "wont_fix");
+        assert_eq!(decided["state"]["history"][0]["action"], "wont_fix");
+        assert_eq!(decided["state"]["history"][1]["action"], "agree");
+        assert!(post_verify(body).await.1.data.unwrap().passed);
+        let (status, _) = annotation_state_request("POST", path, &jd, Some(apply("reject"))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut rows = test_db().await.query(
+            "SELECT VALUE decision_status FROM review_annotation_states WHERE form_id = $form_id AND review_round = 1",
+        ).bind(("form_id", form_id.to_string())).await.unwrap();
+        assert_eq!(rows.take::<Vec<String>>(0).unwrap(), vec!["pending"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn test_record_save_rejects_explicit_foreign_form_before_replacing_evidence() {
+    with_test_store(async {
+        let form = "FORM-EVIDENCE-SCOPE";
+        insert_task_seed(form, "SJ", "JH", "SH", "jd", "submitted").await;
+        let task = super::review_form::find_task_by_form_id(form).await.unwrap().unwrap();
+        let token = s2s_token("JH", "jd");
+        let path = "/api/review/records";
+        let legacy = serde_json::json!({
+            "taskId": task.id, "formId": form, "annotations": [{"id":"legacy"}],
+        });
+        let (status, saved) = records_request("POST", path, &token, Some(legacy.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let mut changed = legacy;
+        changed["recordBaseRevision"] = saved["record"]["recordRevision"].clone();
+        for (key, value) in [
+            ("formId", serde_json::json!("OTHER")),
+            ("annotations", serde_json::json!([{"id":"text","formId":"OTHER"}])),
+            ("cloudAnnotations", serde_json::json!([{"id":"cloud","form_id":"OTHER"}])),
+            ("rectAnnotations", serde_json::json!([{"id":"rect","formId":"OTHER"}])),
+            ("obbAnnotations", serde_json::json!([{"id":"box","formId":"OTHER"}])),
+            ("measurements", serde_json::json!([{"id":"m","formId":"OTHER"}])),
+        ] {
+            let mut request = changed.clone();
+            request[key] = value;
+            let (status, response) = records_request("POST", path, &token, Some(request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {response}");
+            assert_eq!(response["success"], false);
+        }
+        let (status, records) = records_request("GET", &format!("{path}/by-task/{}", task.id), &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{records}");
+        assert_eq!(records["records"][0]["recordRevision"], changed["recordBaseRevision"]);
+        assert_eq!(records["records"][0]["annotations"][0]["id"], "legacy");
+    }).await;
+}
+
+#[tokio::test]
+async fn test_unreadable_annotation_states_cannot_approve_an_agreed_snapshot() {
+    with_test_store(async {
+        let form_id = "FORM-STATE-READ-ERROR";
+        seed_task_with_record(
+            form_id, "jd", "submitted", "ann-1", "旧快照已通过",
+            Some("fixed"), Some("agreed"), "agreed",
+        ).await;
+        seed_form_stub(form_id, "SJ", Some("sj")).await;
+        let task = super::review_form::find_task_by_form_id(form_id).await.unwrap().unwrap();
+        let token = s2s_token("JH", "jd");
+        let agree = serde_json::json!({
+            "form_id": form_id, "token": token, "action": "agree",
+            "actor": { "id": "JH", "name": "JH", "roles": "jd" },
+            "next_step": { "assignee_id": "SH", "name": "SH", "roles": "sh" }
+        });
+
+        // 真正查空时，历史单据仍可按快照通过。
+        let (status, legacy) = post_verify(agree.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(legacy.data.unwrap().passed);
+
+        test_db().await.query(
+            "CREATE review_annotation_states SET form_id = $form_id, task_id = $task_id, \
+             annotation_id = 'ann-1', annotation_type = 'text', review_round = 'broken', \
+             resolution_status = 'open', decision_status = 'rejected', updated_at = time::now()",
+        )
+        .bind(("form_id", form_id.to_string()))
+        .bind(("task_id", task.id.clone()))
+        .await.unwrap().check().unwrap();
+
+        let (status, verify) = post_verify(agree.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{verify:?}");
+        assert!(verify.data.is_none());
+        let (status, sync) = post_sync(agree).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{sync:?}");
+        assert!(sync.data.is_none());
+
+        let (status, check) = review_route_request(
+            app(), "POST", "/api/review/annotations/check", &token,
+            Some(serde_json::json!({ "form_id": form_id, "intent": "agree_advance" })),
+        ).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{check}");
+        assert_eq!(check["success"], false);
+        assert!(check["data"].is_null());
+
+        let (status, states) = annotation_state_request(
+            "GET", &format!("/api/review/annotation-states?form_id={form_id}&task_id={}", task.id),
+            &token, None,
+        ).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{states}");
+        assert_eq!(states["success"], false);
+        assert!(states["states"].is_null());
+        let (status, query) = post_sync(serde_json::json!({
+            "form_id": form_id, "token": token, "action": "query"
+        })).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{query:?}");
+        assert!(query.data.is_none());
+
+        let manual = create_token("project-1", "JH", None, Some("jd"), Some("manual")).unwrap().0;
+        let (status, submit) = tasks_request(
+            "POST", &format!("/api/review/tasks/{}/submit", task.id), &manual,
+            Some(serde_json::json!({ "comment": "送审" })),
+        ).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{submit}");
+        assert_eq!(submit["success"], false);
+        let after = super::review_form::find_task_by_form_id(form_id).await.unwrap().unwrap();
+        assert_eq!(after.current_node, "jd");
+        assert_eq!(after.status, "submitted");
+        assert!(history_actions(&task.id).await.is_empty());
+
+        // 退回不跑批注闸门。事务已提交，回读失败不能让调用方重试退回。
+        let (status, returned) = post_sync(serde_json::json!({
+            "form_id": form_id, "token": token, "action": "return",
+            "actor": { "id": "JH", "name": "JH", "roles": "jd" },
+            "next_step": { "assignee_id": "SJ", "name": "SJ", "roles": "sj" }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{returned:?}");
+        assert_eq!(returned.data.unwrap()["current_node"], "sj");
+        assert_eq!(history_actions(&task.id).await, vec!["return"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn test_agreed_cloud_does_not_hide_open_text_with_same_id() {
+    with_test_store(async {
+        let form_id = "FORM-SHARED-ANNOTATION-ID";
+        seed_task_with_record(
+            form_id, "jd", "submitted", "same-id", "未处理文字", None, None, "same-id",
+        ).await;
+        let task = super::review_form::find_task_by_form_id(form_id).await.unwrap().unwrap();
+        test_db().await.query(
+            "UPDATE review_records SET cloud_annotations = [{ id: 'same-id' }] WHERE form_id = $form_id; \
+             CREATE review_annotation_states SET form_id = $form_id, task_id = $task_id, \
+             annotation_id = 'same-id', annotation_type = 'cloud', review_round = 1, \
+             resolution_status = 'fixed', decision_status = 'agreed', updated_at = time::now()",
+        )
+        .bind(("form_id", form_id.to_string()))
+        .bind(("task_id", task.id))
+        .await.unwrap().check().unwrap();
+
+        let token = s2s_token("JH", "jd");
+        let (status, verify) = post_verify(serde_json::json!({
+            "form_id": form_id, "token": token, "action": "agree"
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{verify:?}");
+        assert!(!verify.data.unwrap().passed);
+        let check = verify.annotation_check.unwrap();
+        assert_eq!(check["summary"]["total"], 2);
+        assert_eq!(check["summary"]["approved"], 1);
+        assert_eq!(check["summary"]["open"], 1);
+        assert_eq!(check["blockers"][0]["annotation_type"], "text");
+        assert_eq!(check["blockers"][0]["annotation_id"], "same-id");
+
+        let (status, filtered) = review_route_request(
+            app(), "POST", "/api/review/annotations/check", &token,
+            Some(serde_json::json!({
+                "form_id": form_id, "intent": "agree_advance", "included_types": ["text"]
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["data"]["passed"], false);
+        assert_eq!(filtered["data"]["summary"]["open"], 1);
+    }).await;
+}
+
 async fn seed_agreed_annotation_at_sh(form_id: &str, annotation_id: &str) -> String {
     cleanup_form_bundle(form_id).await;
     let _ = test_db()

@@ -29,7 +29,7 @@ use aios_core::ssc_setting::{
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::get_db_option;
 use aios_database::runtime_exec::db_manager_host::AiosDBManager;
-use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
+use aios_database::spatial::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use chrono::{Datelike, Local, Timelike};
 use futures::StreamExt;
@@ -55,8 +55,46 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    IncrementVerificationChild,
     /// 起增量服务（不带任何子命令时的默认行为）。
     Serve(ServeArgs),
+    /// 校验本机归档的所有世代，输出 JSON 和中文摘要。
+    HistoryVerify {
+        #[arg(long)] root: PathBuf,
+        /// 额外从指定库逐次独立重算完整保存链（需要可读工程环境）。
+        #[arg(long)] against_source: Option<u32>,
+    },
+    /// 将本机归档的全部已发布世代备份到一个新目录。
+    HistoryBackup { #[arg(long)] root: PathBuf, #[arg(long)] out: PathBuf },
+    /// 从已校验的完整备份恢复到一个新目录。
+    HistoryRestore { #[arg(long)] backup: PathBuf, #[arg(long)] root: PathBuf },
+    /// 在配置好的本机源上采集指定库的连续保存链。
+    HistoryExport {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        dbnum: u32,
+        #[arg(long)]
+        through: Option<u32>,
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// 启动本机历史服务。默认离线只读，可指定 --on-demand 从工程源按需生成。
+    HistoryServe {
+        /// 仅在查看时读取工程源，按请求写入独立的 DuckLake 缓存。
+        #[arg(long, requires_all = ["dbnum", "site"])]
+        on_demand: bool,
+        #[arg(long, requires = "on_demand")]
+        dbnum: Option<u32>,
+        /// 目录中展示的 SITE 参考号。
+        #[arg(long, requires = "on_demand")]
+        site: Option<String>,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// 打印可用于发布与二进制补丁追踪的完整构建身份。
     Version(VersionArgs),
     /// 取本机服务的增量链路追踪。纯客户端，走 HTTP，不拿实例锁。
@@ -340,11 +378,33 @@ struct TraceArgs {
     url: Option<String>,
 }
 
+fn history_report(result: anyhow::Result<serde_json::Value>) -> anyhow::Result<()> {
+    match result {
+        Ok(report) => {
+            eprintln!("归档校验完成：{} 个世代，{} 次保存，格式 v{}，{}",
+                report["generations"].as_array().map_or(0, Vec::len),
+                report["sessions"], report["schema_version"],
+                if report["legacy_unverified"] == true { "旧版来源未验证，仅供只读" } else { "归档内部一致" });
+            println!("{report}");
+            Ok(())
+        }
+        Err(err) => {
+            println!("{}", serde_json::json!({"ok":false,"error":format!("{err:#}")}));
+            Err(err)
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_none_or(|arg| arg == "serve") {
+        aios_database::process_diagnostics::prefer_space_efficient_malloc()?;
+    }
     aios_database::init_host_bridges();
     aios_server::review::ensure_host_hooks();
     aios_database::process_diagnostics::install_panic_hook();
     aios_database::process_diagnostics::install_crash_handlers();
+    let _ = aios_database::tracing_telemetry::init_from_env();
     use clap::Parser;
 
     let cli = Cli::parse();
@@ -360,6 +420,48 @@ fn main() -> anyhow::Result<()> {
     }
     let _ = pool.build_global();
     let serve = match cli.command {
+        Some(Command::IncrementVerificationChild) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(aios_database::increment_verification::diagnose_in_child());
+        }
+        Some(Command::HistoryVerify { root, against_source:Some(dbnum) }) => {
+            let result=tokio::runtime::Builder::new_multi_thread()
+                .enable_all().thread_stack_size(RUNTIME_STACK_SIZE).build()?
+                .block_on(aios_server::history_archive::verify_source(&root,dbnum));
+            return history_report(result);
+        }
+        Some(Command::HistoryVerify { root, against_source:None }) =>
+            return history_report(aios_server::history_archive::verify_archive(&root)),
+        Some(Command::HistoryBackup { root, out }) =>
+            return history_report(aios_server::history_archive::backup_archive(&root, &out)),
+        Some(Command::HistoryRestore { backup, root }) =>
+            return history_report(aios_server::history_archive::restore_archive(&backup, &root)),
+        Some(Command::HistoryExport {root,dbnum,through,rebuild}) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(aios_server::history_archive::export(root,dbnum,through,rebuild));
+        }
+        Some(Command::HistoryServe {root,port,on_demand,dbnum,site}) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(async move {
+                    if on_demand {
+                        let (Some(dbnum), Some(site)) = (dbnum,site) else {
+                            anyhow::bail!("按需模式需要指定 --dbnum 和 --site");
+                        };
+                        aios_server::history_archive::serve_on_demand(root, port, dbnum, site).await
+                    } else {
+                        aios_server::history_archive::serve(root,port).await
+                    }
+                });
+        }
         Some(Command::Version(args)) => return print_version(&args),
         Some(Command::Trace(args)) => return fetch_trace(&args),
         Some(Command::RvmCheck(args)) => return run_rvm_check(args),

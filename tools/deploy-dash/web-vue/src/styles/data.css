@@ -1,3 +1,17 @@
+.db-view .legacy-pane { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; }
+.legacy-pane .legacy-toolbar, .legacy-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.legacy-toolbar label, .legacy-list label { display: inline-flex; align-items: center; gap: 6px; }
+.legacy-note, .legacy-status { margin: 0; padding: 4px 12px; line-height: 1.6; }
+.legacy-list { min-height: 140px; overflow: auto; margin: 0 12px; }
+.legacy-list table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+.legacy-list th, .legacy-list td { padding: 8px 10px; text-align: left; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.legacy-list .legacy-group { background: color-mix(in srgb, currentColor 6%, transparent); }
+.legacy-status progress { flex: 1 1 140px; min-width: 100px; }
+.legacy-pane summary { cursor: pointer; }
+.legacy-pane .db-source-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); padding: 0 12px; gap: 10px; }
+.legacy-pane .db-source-fields label { display: grid; gap: 4px; }
+.legacy-pane .db-source-fields input { min-width: 0; width: 100%; }
+
 /* 数据管理页（ADR-109）：新页面自己的样式，手写，不从旧分片生成；scripts/gate.mjs 把它和照搬的三份一起核对。类名一律 db- 开头。 */
 :root{--db-kw:#7c3aed;--db-str:#15803d;--db-num:#b45309;--db-rec:#0369a1;--db-fn:#be185d;--db-var:#a16207;--db-com:#737373}
 html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--db-fn:#f9a8d4;--db-var:#fde68a;--db-com:#a3a3a3}
@@ -91,6 +105,15 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .db-stmt{max-width:520px;overflow:hidden;color:var(--ink2);font-family:var(--mono);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
 .db-result .db-table-scroll{max-height:50vh}
 
+/* 迁移 */
+.db-migration .db-banner{margin:0 0 8px}
+.db-migration .db-toolbar{gap:10px;overflow-wrap:anywhere}
+.db-source-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:12px;margin-top:8px}
+.db-source-fields label{display:grid;gap:6px;font-size:12px;color:var(--ink2)}
+.db-source-fields input{width:100%;min-width:0}
+.db-migration .db-table-scroll{max-height:60vh}
+.db-migration .cell-wrap{min-width:170px;overflow-wrap:anywhere}
+
 /* 写确认框 */
 .db-ask-list{display:flex;flex-direction:column;gap:6px;max-height:50vh;margin:0;padding-left:20px;overflow:auto}
 
@@ -98,3 +121,8 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
   .db-explore{grid-template-columns:1fr}
   .db-tables{max-height:220px;border-right:0;border-bottom:1px solid var(--line)}
 }
+
+.db-view .legacy-checks { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; margin: 10px 0; }
+.db-view .legacy-checks label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.db-view .legacy-checks input { width: 16px; height: 16px; }
+.db-view .legacy-note summary { cursor: pointer; }

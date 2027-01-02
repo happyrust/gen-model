@@ -8,6 +8,7 @@ import { useChunkedList } from '../../composables/useChunkedList';
 import { roomsCountCell, roomsTerm } from '../../domain/rooms.js';
 import { ROOMS_BATCH, ROOMS_COUNTS_OFF, ROOMS_FIRST, useRoomsStore, type RoomsSortKey } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
+import RoomAuditPanel from './RoomAuditPanel.vue';
 import RoomRulePanel from './RoomRulePanel.vue';
 
 interface RoomRow {
@@ -90,7 +91,8 @@ function openLibs(e: MouseEvent): void {
         <button id="rooms-refresh" class="btn-sm ghost icon-only" aria-label="重新读取房间清单" data-tip="重新读取" @click="rooms.loadRooms(true)"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
-    <RoomRulePanel prefix="rm" />
+    <RoomRulePanel v-if="ui.curView !== 'wizard'" prefix="rm" />
+    <RoomAuditPanel />
     <div id="rooms-notes" class="rooms-notes" :class="{ hidden: !v.notes.length }">
       <div v-for="(n, i) in v.notes" :key="i" class="rooms-note" :class="n.tone || undefined">
         <div>{{ n.text + (n.retry ? ' ' : '') }}<button v-if="n.retry" type="button" class="link-btn" @click="rooms.loadRooms(true)">重试</button></div>

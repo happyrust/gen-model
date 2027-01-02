@@ -30,7 +30,7 @@ pub(crate) async fn generate_unit_model(
     mgr: &impl IncrementHostRef,
     root_refno: &str,
 ) -> anyhow::Result<()> {
-    generate_unit_model_with_rooms(mgr, root_refno, None).await
+    generate_unit_model_with_rooms(mgr, root_refno, None).await.map(|_| ())
 }
 
 /// 同 [`generate_unit_model`]，但带上**本任务**开工时冻住的那台房间计算器（一任务一台，ADR-073 D1 / D12，
@@ -38,8 +38,8 @@ pub(crate) async fn generate_unit_model(
 pub(crate) async fn generate_unit_model_with_rooms(
     mgr: &impl IncrementHostRef,
     root_refno: &str,
-    rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
-) -> anyhow::Result<()> {
+    rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
+) -> anyhow::Result<crate::model::types::CatalogueEvidence> {
     crate::runtime_exec::model_refresh::ModelRefreshPolicy::generate_roots_with_rooms(
         mgr,
         &[root_refno.to_string()],
@@ -209,6 +209,10 @@ pub struct DbnumStatus {
     /// 整格缺失 = 非 DESI 行，或读不到水位行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_alignment: Option<RoomAlignmentColumns>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub rebuild_request: Option<serde_json::Value>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub room_pending_reason: Option<String>,
 }
 
 /// `/dbnums` 每行 `room_alignment` 格的形状（spec §4.7；ADR-073 D14）。
@@ -308,4 +312,3 @@ pub(crate) fn exclusion_of(
     };
     Exclusion { reason, detail }
 }
-

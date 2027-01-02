@@ -18,6 +18,8 @@ use crate::server::{Shared, Site};
 use crate::timefmt;
 use crate::{AGENT_VERSION, proto};
 
+mod management;
+
 const BODY_LIMIT: usize = 64 * 1024;
 
 fn group_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -32,6 +34,7 @@ pub struct MockState {
     password_set: bool,
     secret_set: bool,
     active: bool,
+    running_generation: Option<String>,
     intent: String,
     activated_at: Option<String>,
     intent_at: Option<String>,
@@ -39,7 +42,7 @@ pub struct MockState {
 
 impl Default for MockState {
     fn default() -> Self {
-        Self { config: None, password_set: false, secret_set: false, active: false, intent: "never".into(), activated_at: None, intent_at: None }
+        Self { config: None, running_generation: None, password_set: false, secret_set: false, active: false, intent: "never".into(), activated_at: None, intent_at: None }
     }
 }
 
@@ -47,7 +50,8 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         ["v1", "collab", "status"] | ["v1", "collab", "peers"] | ["v1", "collab", "doctor"] | ["v1", "collab", "inbox"] | ["v1", "collab", "activity"] | ["v1", "collab", "events"] => "GET",
         ["v1", "collab", "config"] => "GET, PUT, DELETE",
-        ["v1", "collab", "activate"]
+        ["v1", "collab", "management"]
+        | ["v1", "collab", "activate"]
         | ["v1", "collab", "stop"]
         | ["v1", "collab", "test-broker"]
         | ["v1", "collab", "push"]
@@ -110,8 +114,8 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, si
     }
     match (method, segs.as_slice()) {
         ("GET", ["v1", "collab", "group"]) => group_get(site, site_label).await,
-        ("PUT", ["v1", "collab", "group"]) => group_put(sh, site, req, site_label).await,
-        ("DELETE", ["v1", "collab", "group"]) => group_delete(sh, site, req).await,
+        ("POST", ["v1", "collab", "management"]) => management::handle(sh, site, req, site_label).await,
+        ("PUT" | "DELETE", ["v1", "collab", "group"]) => management::required(),
         _ => {
             if let Some(fwd) = classify(method, &segs) {
                 forward(sh, site, req, site_label, fwd).await
@@ -137,6 +141,9 @@ async fn forward(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, site_label: 
 
     if fwd.busy && let Some(id) = site.active_job_id() {
         return finish(sh, req, fwd.audit, skip_audit, args, busy(id));
+    }
+    if fwd.busy && !skip_audit {
+        return finish(sh, req, fwd.audit, false, args, management::required());
     }
     let resp = if site.mock {
         mock_call(site, req, site_label, &fwd, parsed.as_ref())
@@ -330,58 +337,6 @@ async fn group_get(site: &Site, site_label: &str) -> Response {
     }
 }
 
-async fn group_put(sh: &Arc<Shared>, site: &Site, req: &Request, site_label: &str) -> Response {
-    let text = match body_text(req) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let raw = match serde_json::from_str::<Value>(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            sh.audit(req, "collab.group", json!({}), None, None, "bad_request");
-            return err(400, proto::error_code::BAD_REQUEST, format!("请求体认不出来：{e}"));
-        }
-    };
-    if has_secret_key(&raw) {
-        sh.audit(req, "collab.group", json!({}), None, None, "bad_request");
-        return err(400, proto::error_code::BAD_REQUEST, "组定义不能带 password、shared_secret、token");
-    }
-    let put: proto::PutGroupRequest = match serde_json::from_value(raw) {
-        Ok(v) => v,
-        Err(e) => {
-            sh.audit(req, "collab.group", json!({}), None, None, "bad_request");
-            return err(400, proto::error_code::BAD_REQUEST, format!("组定义认不出来：{e}"));
-        }
-    };
-    if let Err(msg) = validate_group(&put.group) {
-        sh.audit(req, "collab.group", json!({ "group_id": put.group.group_id, "rev": put.group.rev }), None, None, "bad_request");
-        return err(400, proto::error_code::BAD_REQUEST, msg);
-    }
-    let path = site_paths::collab_json(site.root());
-    let expect = put.expect_rev;
-    let group = put.group.clone();
-    let saved = tokio::task::spawn_blocking(move || write_group(&path, &group, expect)).await;
-    match saved {
-        Ok(Ok(stored)) => {
-            sh.audit(
-                req,
-                "collab.group",
-                json!({ "group_id": stored.group_id, "rev": stored.rev, "members": stored.members.len() }),
-                None,
-                None,
-                "ok",
-            );
-            group_body(site_label, serde_json::to_value(&stored).unwrap_or(Value::Null), None)
-        }
-        Ok(Err(WriteErr::Conflict { message, .. })) => {
-            sh.audit(req, "collab.group", json!({ "group_id": put.group.group_id, "rev": put.group.rev, "expect_rev": put.expect_rev }), None, None, "rejected");
-            err(409, proto::error_code::REJECTED, message)
-        }
-        Ok(Err(WriteErr::ErrWrite(msg))) => err(500, proto::error_code::INTERNAL, msg),
-        Err(e) => err(500, proto::error_code::INTERNAL, format!("写组定义异常：{e}")),
-    }
-}
-
 #[derive(Debug)]
 enum WriteErr {
     Conflict {
@@ -390,29 +345,6 @@ enum WriteErr {
         message: String,
     },
     ErrWrite(String),
-}
-
-async fn group_delete(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
-    let path = site_paths::collab_json(site.root());
-    let removed = tokio::task::spawn_blocking(move || {
-        let _g = group_lock();
-        if !path.exists() {
-            return Ok(false);
-        }
-        std::fs::remove_file(&path).map(|()| true).map_err(|e| format!("删不掉 {}：{e}", path.display()))
-    })
-    .await;
-    match removed {
-        Ok(Ok(removed)) => {
-            sh.audit(req, "collab.group_delete", json!({ "removed": removed }), None, None, "ok");
-            json_status(200, &json!({ "removed": removed }))
-        }
-        Ok(Err(msg)) => {
-            sh.audit(req, "collab.group_delete", json!({}), None, None, "internal");
-            err(500, proto::error_code::INTERNAL, msg)
-        }
-        Err(e) => err(500, proto::error_code::INTERNAL, format!("删组定义异常：{e}")),
-    }
 }
 
 enum ReadGroup {
@@ -433,11 +365,33 @@ fn read_group(path: &Path) -> Result<ReadGroup, String> {
     }
 }
 
+/// 旧账号账本没有 owners。仅允许本机已登记的成员、工程和本机中继同时吻合时迁移。
+pub(crate) fn local_broker_owner(site: &Site, group_id: &str, port: u16) -> Option<String> {
+    let project = site.fresh_stack()?.project?;
+    let path = site_paths::collab_json(site.root());
+    let ReadGroup::Parsed(group) = read_group(&path).ok()? else { return None };
+    validate_group(&group).ok()?;
+    let broker = &group.broker;
+    if site.read_only || project.code != group.project_code || group_id != group.group_id
+        || port != broker.port || broker.username != crate::broker::username_for(group_id)
+        || broker.server.is_empty() {
+        return None;
+    }
+    let local = group.members.iter().filter(|member| {
+        member.site == project.name && member.server == broker.server &&
+            matches!(member.broker_host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    });
+    (local.count() == 1).then_some(project.code)
+}
+
 fn write_group(path: &Path, group: &proto::CollabGroup, expect_rev: Option<u64>) -> Result<proto::CollabGroup, WriteErr> {
     let _g = group_lock();
+    if expect_rev.is_none() && !matches!(read_group(path), Ok(ReadGroup::Missing)) {
+        return Err(WriteErr::Conflict { rev: None, message: "站点已有组定义，请刷新核对".into() });
+    }
     if let Some(expect) = expect_rev {
         match read_group(path) {
-            Ok(ReadGroup::Parsed(old)) if old.rev != expect => {
+            Ok(ReadGroup::Parsed(old)) if old.rev != expect || old.group_id != group.group_id || old.project_code != group.project_code || group.rev <= old.rev => {
                 return Err(WriteErr::Conflict { rev: Some(old.rev), message: format!("组定义刚被别人改过（现有 rev 是 {}），重新读再提交", old.rev) });
             }
             Ok(ReadGroup::Missing) => {
@@ -586,6 +540,9 @@ fn mock_status(st: &MockState, scene: &str) -> Value {
     let conflicts = if scene == "conflict" { json!([{ "kind": "duplicate_location", "location": "peer-b" }]) } else { json!([]) };
     json!({
         "configured": cfg.is_some(),
+        "config_generation": cfg.and_then(|c| c.get("generation")),
+        "running_generation": st.running_generation,
+        "pending_activation": cfg.and_then(|c| c["generation"].as_str()) != st.running_generation.as_deref(),
         "active": st.active,
         "intent": st.intent,
         "intent_changed_at": st.intent_at,
@@ -612,6 +569,7 @@ fn mock_config(site: &Site, st: &MockState) -> Value {
         "configured": st.config.is_some(),
         "config_path": site_paths::collab_json(site.root()).display().to_string(),
         "backend_project_code": code,
+        "write_guard": management::mock_guard(site, st),
         "backend_project_name": name,
         "config": st.config,
     })
@@ -663,6 +621,7 @@ fn mock_put_config(site: &Site, st: &mut MockState, body: Option<&Value>) -> Res
     apply_secret_len(&mut st.secret_set, body.get("shared_secret"), "shared_secret", 32)?;
     let check_only = body.get("check_only").and_then(|v| v.as_bool()).unwrap_or(false);
     let public = json!({
+        "generation": management::new_id()?,
         "group_id": group_id,
         "project_code": project_code,
         "location": location,
@@ -758,6 +717,7 @@ fn mock_activate(st: &mut MockState) -> Result<Value, Response> {
     let reused = st.active;
     let now = timefmt::now_iso();
     st.active = true;
+    st.running_generation = st.config.as_ref().and_then(|c| c["generation"].as_str()).map(str::to_owned);
     st.intent = "active".into();
     st.intent_at = Some(now.clone());
     if st.activated_at.is_none() {
@@ -770,6 +730,7 @@ fn mock_activate(st: &mut MockState) -> Result<Value, Response> {
 fn mock_stop(st: &mut MockState) -> Value {
     let now = timefmt::now_iso();
     st.active = false;
+    st.running_generation = None;
     if st.intent != "never" || st.config.is_some() {
         st.intent = "stopped".into();
         st.intent_at = Some(now.clone());

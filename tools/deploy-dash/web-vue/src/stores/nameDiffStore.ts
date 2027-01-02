@@ -1,4 +1,4 @@
-// 增量任务页的两档（「批次」与「按名称」）和「按名称」这一档的数据（ADR-098 名称口径：同一个库里名称相同就认作同一个构件，
+// 增量任务页的视图切换和「按名称」的数据（ADR-098 名称口径：同一个库里名称相同就认作同一个构件，
 // 不看参考号）。选的哪一档记在浏览器里。「按名称」一档点一批、或者手工填库号和会话才去读（GET /v1/name-diff），不进状态轮询；
 // 只读，不触发入库或生成。切换服务器或站点时结果清掉、在飞的读取回来时作废，选的哪一档不动。判定和文字都在 nameDiffModel 里。
 import { defineStore } from 'pinia';
@@ -7,7 +7,7 @@ import { errWhy } from '../domain/status.js';
 import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
 import {
-  NAME_AGENT_OLD, nameBaselineText, nameBatches, nameDiffPath, nameExtras, nameFilterChips, nameManualQuery, namePager, nameQueryTitle,
+  NAME_AGENT_OLD, NAME_UNIT_ROWS, nameBaselineText, nameBatches, nameDiffPath, nameExtras, nameFilterChips, nameManualQuery, namePager, nameQueryTitle,
   nameRowMatches, nameRulesText, nameSummary, nameUnavailable, nameUnitList,
   type NameBatch, type NameFilter, type NameNote, type NameQuery, type NameReport, type NameRow
 } from './nameDiffModel';
@@ -15,11 +15,12 @@ import { useStatusStore } from './statusStore';
 import { QUEUE_MODE_KEY } from './storageKeys';
 
 /** 增量任务页看的是哪一档 */
-export type QueueMode = 'batch' | 'names';
+export type QueueMode = 'batch' | 'names' | 'verify';
 
 function savedMode(): QueueMode {
   try {
-    return localStorage.getItem(QUEUE_MODE_KEY) === 'names' ? 'names' : 'batch';
+    const saved = localStorage.getItem(QUEUE_MODE_KEY);
+    return saved === 'names' || saved === 'verify' ? saved : 'batch';
   } catch (_) {
     return 'batch';
   }
@@ -39,7 +40,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   const on = computed(() => mode.value === 'names');
 
   function setMode(m: QueueMode): void {
-    mode.value = m === 'names' ? 'names' : 'batch';
+    mode.value = m === 'names' || m === 'verify' ? m : 'batch';
     try { localStorage.setItem(QUEUE_MODE_KEY, mode.value); } catch (_) { /* 存不了就只在这一次 */ }
   }
 
@@ -88,7 +89,11 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   const rulesText = computed(() => nameRulesText(report.value));
   const chips = computed(() => nameFilterChips(report.value));
   const pager = computed(() => namePager(page.value, rawRows.value.length, report.value));
-  const units = computed(() => nameUnitList(report.value));
+  const unitLimit = ref(NAME_UNIT_ROWS);
+  const units = computed(() => nameUnitList(report.value, unitLimit.value));
+  function moreUnits() {
+    unitLimit.value += NAME_UNIT_ROWS;
+  }
   const extras = computed(() => nameExtras(report.value));
   const detailRow = computed<NameRow | null>(() => rows.value.find((r) => nameRowKey(r) === detail.value) || null);
 
@@ -143,6 +148,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
       report.value = null;
       note.value = nameUnavailable(res);
     } else {
+      unitLimit.value = NAME_UNIT_ROWS;
       report.value = res.report as NameReport;
     }
   }
@@ -232,7 +238,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   return {
     mode, on, setMode,
     batches, query, picked, filter, search, renumberedOnly, localFiltered, cursors, detail, formDb, formA, formB, formErr,
-    report, note, loading, rawRows, rows, page, title, summary, baselineText, rulesText, chips, pager, units, extras, detailRow, emptyText,
+    report, note, loading, rawRows, rows, page, title, summary, baselineText, rulesText, chips, pager, units, moreUnits, extras, detailRow, emptyText,
     load, pickBatch, runManual, setFilter, setSearch, toggleRenumbered, clearLocalFilter, goPage, showRow, resetForTarget
   };
 });

@@ -60,6 +60,29 @@ pub trait RuleCheckHost: Send + Sync + 'static {
         &self,
         elements: &[RefU64],
     ) -> BoxFuture<'_, anyhow::Result<HashMap<RefU64, BTreeSet<String>>>>;
+    /// Resolve a selection into room identities. Name-only adapters must not
+    /// silently expand one ambiguous room number into several rooms.
+    fn selected_room_ids<'a>(
+        &'a self,
+        trays: &'a [RefU64],
+        rooms: &'a crate::room::RoomSemantics,
+        _attrs: &'a dyn crate::ElementAttributes,
+    ) -> BoxFuture<'a, anyhow::Result<BTreeSet<String>>> {
+        Box::pin(async move {
+            let mapping = self.load_element_rooms(trays).await?;
+            let mut result = BTreeSet::new();
+            for tray in trays {
+                let names = mapping.get(tray).ok_or_else(|| anyhow::anyhow!("房间归属响应不完整"))?;
+                for name in names {
+                    let mut matched = rooms.blocks.iter().filter(|r| &r.room_num == name);
+                    let block = matched.next().ok_or_else(|| anyhow::anyhow!("找不到房间 {name}"))?;
+                    anyhow::ensure!(matched.next().is_none(), "房间编号不唯一");
+                    result.insert(block.room.refno().to_string());
+                }
+            }
+            Ok(result)
+        })
+    }
     fn meshes_dir(&self) -> PathBuf;
     fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>>;
     fn is_durable_store(&self) -> bool;

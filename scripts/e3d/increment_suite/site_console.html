@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SITE 副本 · 增量正确性验证</title>
+<link rel="stylesheet" href="/console.css">
+<script src="/console.js" defer></script>
+</head>
+<body>
+<header><div class="line"><div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="m16 2 13 7-13 7L3 9zM3 16l13 7 13-7M3 23l13 7 13-7"/></svg>增量正确性验证</div><div id="identity">连接本机 Design</div></div></header>
+<main>
+<div class="line heading"><div><h1>SITE 副本测试</h1><p id="context">选择已有 SITE，将副本放到现有 Design 库中。源 SITE 留作对照。</p></div><button id="scan" disabled>重新扫描</button></div>
+<p id="routing" hidden></p>
+<div id="alert" role="status" hidden></div>
+<nav aria-label="测试流程">
+<button data-page="source" class="current">选择源 SITE <span id="total">0</span></button>
+<button data-page="copies">操作副本 <span id="copiesCount">0</span></button>
+<button data-page="audit">核对记录 <span id="auditCount">0</span></button>
+</nav>
+<section id="source" class="split">
+<article>
+<div class="tools">
+<input type="search" placeholder="搜索名称、RefNo 或库号" aria-label="搜索 SITE" id="query">
+<select id="type" aria-label="按类型筛选"><option value="">全部类型</option><option value="both">含设备和 BOX</option></select>
+<div class="pair"><input type="number" min="1" max="99" value="3" id="amount" aria-label="随机推荐数"><button id="random" disabled>随机推荐</button></div>
+</div>
+<div class="scroll">
+<table><thead><tr><th></th><th>源 SITE / RefNo</th><th>库号</th><th>EQUI</th><th>BOX</th><th>BRAN</th><th>CYLI</th><th>FRMW</th><th>ZONE</th></tr></thead><tbody id="sites"></tbody></table>
+</div>
+<footer id="filtered"></footer>
+</article>
+<aside>
+<div class="line"><h2>待复制清单 <b id="chosen">0</b></h2><button id="clear" class="link" disabled>清空</button></div>
+<div id="selection"></div>
+<label for="dest">目标 Design 库</label>
+<select id="dest" disabled><option value="">请选择可写库</option></select>
+<p id="destInfo"></p>
+<button id="preview" class="primary wide" disabled>预览复制</button>
+<p class="hint">只创建新的 SITE，沿用现有元件库。确认复制后仍需单独选择并确认测试操作。源件保持不变。</p>
+</aside>
+</section>
+<section id="copies" hidden>
+<article>
+<div id="emptyCopies" class="empty">还没有验证过的副本。请先在「选择源 SITE」中预览并确认复制。</div>
+<div id="chooseCopy" hidden>
+<div class="tools"><label for="copy">已验证副本</label><select id="copy"></select><select id="op" aria-label="测试动作"></select><input type="search" id="member" placeholder="搜索元件或 RefNo" aria-label="搜索元件"><button id="suggest" disabled>随机推荐元件</button></div>
+<p id="memberNote"></p>
+<div class="scroll"><table><thead><tr><th>类型</th><th>副本元件 / RefNo</th><th>Owner</th><th>当前值</th><th>匹配依据</th><th>操作</th></tr></thead><tbody id="items"></tbody></table></div>
+</div>
+</article>
+</section>
+<section id="audit" hidden>
+<article><div class="tools"><h2>增量核对记录</h2><div class="tools actionsBar"><button id="recover" hidden>补核已保存的操作</button><button id="refresh" disabled>刷新增量结果</button><button id="download" disabled>导出记录</button></div></div>
+<p class="hint" id="auditHint"></p>
+<div id="overview" class="overview"></div>
+<div class="auditSummary"><p id="coverage"></p><label><input type="checkbox" id="showAll">显示扫描与执行过程</label></div>
+<div class="scroll"><table><thead><tr><th>时间</th><th>阶段</th><th>源 / 副本</th><th>核对明细</th><th>设备根增量核对</th><th>完整报告</th></tr></thead><tbody id="events"></tbody></table></div>
+</article>
+</section>
+<dialog id="dialog" aria-labelledby="confirmTitle">
+<h2 id="confirmTitle"></h2><div id="details"></div><p class="hint" id="warning"></p>
+<div class="actions"><button id="cancel">取消</button><button class="primary" id="confirm"></button></div>
+</dialog>
+</main></body></html>

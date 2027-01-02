@@ -790,7 +790,7 @@ function Initialize-BackendStart {
 function Start-WebStackFromStart {
     <#
         放回后端起点数据并起后端，等就绪，核对三水位和快照。前提（调用方保证）：两台进程已停、副本已在起点、Test-BackendStart 已过。
-        -WatchPollSecs 大于 0：后端自己跟库文件的间隔拉到这么多秒并关掉周期对账（「不自动跟库」的起法）。
+        -WatchPollSecs 大于 0 时只按指定间隔轮询，也用于「不自动跟库」的验收。
         返回 ok、why、各段用时、三水位、和留存时不同的地方。核对不过时后端留着不停（方便查），由调用方决定。
     #>
     param(

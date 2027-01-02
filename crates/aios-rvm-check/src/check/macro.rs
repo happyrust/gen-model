@@ -15,27 +15,41 @@ pub fn export_body(refno: &str, rvm_file: &Path) -> Result<String> {
     let refno = validate_refno(refno)?;
     let path = export_path(rvm_file)?;
     let element = format!("={refno}");
-    Ok(render(&element, &path, &element))
+    Ok(render(&element, &path, &element, &super::baseline::project_e3d_version()))
 }
 
 /// refno 导出没有落出文件时的退路：按 `Q NAME` 读到的名字再导一次。
 pub fn export_body_by_name(name: &str, rvm_file: &Path) -> Result<String> {
     let name = safe_element_name(name)?;
     let path = export_path(rvm_file)?;
-    Ok(render(&name, &path, &name))
+    Ok(render(&name, &path, &name, &super::baseline::project_e3d_version()))
+}
+
+// E3D 2.1 only accepts the general level setting. The separate HVAC
+// command is a syntax error there, even inside an onerror continue block.
+fn representation_levels(version: &str) -> &'static str {
+    if version == "e3d210" {
+        "representation level 6\n"
+    } else {
+        "representation level 6\nrepresentation level hvac 6\n"
+    }
 }
 
 /// 一次会话里逐个导出多个根（批量对拍：一个库的全部 SITE / APPLDW 共用一次登录）。
 /// `onerror continue` 让一个根导不出（不在 MDB、没名字）时后面的根照常导，单根失败由
 pub fn export_batch_body(roots: &[(String, std::path::PathBuf)]) -> Result<String> {
+    batch_for_version(roots, &super::baseline::project_e3d_version())
+}
+
+fn batch_for_version(roots: &[(String, std::path::PathBuf)], version: &str) -> Result<String> {
     ensure!(!roots.is_empty(), "批量导出至少要一个根");
-    let mut body = String::from(
+    let levels = representation_levels(version);
+    let mut body = format!(
         "onerror continue\n\
          repre insu off\n\
          repre obst off\n\
          repre tube on\n\
-         representation level 6\n\
-         representation level hvac 6\n\
+         {levels}\
          export implied tube into separate containers\n\
          export system /expdri.so\n",
     );
@@ -71,7 +85,8 @@ pub fn export_done_for(log: &str, refno: &str) -> bool {
     log.lines().any(|line| line.trim() == marker)
 }
 
-fn render(navigate: &str, rvm: &str, export_element: &str) -> String {
+fn render(navigate: &str, rvm: &str, export_element: &str, version: &str) -> String {
+    let levels = representation_levels(version);
     format!(
         "{navigate}\n\
          Q CE\n\
@@ -82,8 +97,7 @@ fn render(navigate: &str, rvm: &str, export_element: &str) -> String {
          repre insu off\n\
          repre obst off\n\
          repre tube on\n\
-         representation level 6\n\
-         representation level hvac 6\n\
+         {levels}\
          export implied tube into separate containers\n\
          export system /expdri.so\n\
          export file \"{rvm}\"\n\
@@ -199,6 +213,24 @@ mod tests {
             level_pos < export_pos && level_hvac_pos < export_pos,
             "representation level lines must come before export statements"
         );
+    }
+
+    #[test]
+    fn e3d21_export_omits_the_unsupported_hvac_command_in_single_and_batch_macros() {
+        let roots = [("24382/21".to_owned(), PathBuf::from("cup.rvm"))];
+        for (version, hvac) in [("e3d210", false), ("e3d31", true)] {
+            for body in [
+                render("=24382/21", "cup.rvm", "=24382/21", version),
+                render("/CUP", "cup.rvm", "/CUP", version),
+                batch_for_version(&roots, version).unwrap(),
+            ] {
+                assert_eq!(body.matches("representation level 6\n").count(), 1);
+                assert_eq!(body.contains("representation level hvac 6\n"), hvac);
+                assert!(body.contains("\nexport implied tube into separate containers\n"));
+                assert!(body.find("representation level 6\n").unwrap() < body.find("export ").unwrap());
+                assert!(body.ends_with("$P RVM-CHECK-EXPORT-DONE\n"));
+            }
+        }
     }
 
     #[test]

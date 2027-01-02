@@ -1,0 +1,61 @@
+{
+  "name": "ams8000-model-stage-restart",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "_doc": "726 仅含元数据，正常推进。关闭模型增量后 727 只推进数据。恢复许可重启，不再保存就应从 726 补到 727，核对移动根及未触根。随后推 728 并冷读持久记录。",
+  "steps": [
+    {
+      "to": 726,
+      "task_state": "succeeded",
+      "unit_count": 0
+    },
+    {
+      "to": 727,
+      "restart_model_stage": false,
+      "expect_model_sesno_stay": 726,
+      "task_state": "succeeded",
+      "unit_count": 0
+    },
+    {
+      "to": 727,
+      "restart_model_stage": true,
+      "hold_primary": true,
+      "expect_startup_model_base": 726,
+      "expect_in_sync": { "8000": 727 },
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [0, 0, 500],
+        "24384/23257": [0, 0, 0]
+      },
+      "timeout_secs": 420
+    },
+    {
+      "to": 728,
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [0, 0, 500],
+        "24384/23257": [0, 0, 0]
+      },
+      "task_state": "succeeded",
+      "timeout_secs": 420,
+      "restart": {
+        "records_equal": ["24384/24776", "24384/23257"],
+        "cold_read_only": true
+      }
+    }
+  ]
+}

@@ -200,8 +200,36 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-/// `(working set, private commit)` in bytes; zeros where the platform query is not wired.
-pub(crate) fn process_memory() -> (usize, usize) {
+/// Darwin 的系统分配器在进入 main 之前读取策略。首次启动时保留 PID、参数和工作目录，
+/// 在建立运行时、实例锁和数据库连接之前用新环境重新加载一次。尊重运维显式配置。
+#[cfg(target_os = "macos")]
+pub fn prefer_space_efficient_malloc() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("MallocSpaceEfficient").is_some()
+        || std::env::var_os("AIOS_MALLOC_BOOTSTRAPPED").is_some()
+    {
+        return Ok(());
+    }
+    let mut args = std::env::args_os();
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    if let Some(arg0) = args.next() {
+        cmd.arg0(arg0);
+    }
+    let error = cmd.args(args)
+        .env("MallocSpaceEfficient", "1")
+        .env("AIOS_MALLOC_BOOTSTRAPPED", "1")
+        .exec();
+    Err(error)
+}
+
+/// 字节数。Windows 为工作集和私有提交量，macOS 为驻留量和物理足迹，Linux 为 RSS 和私有页。
+/// Linux 读取 smaps_rollup 需要分配内存，分配失败时的崩溃留痕不能调用它。
+pub fn process_memory() -> (usize, usize) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let m = crate::memory_accounting::native_memory();
+        return (m.rss, m.private);
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -212,6 +240,7 @@ pub(crate) fn process_memory() -> (usize, usize) {
             return (counters.WorkingSetSize, counters.PagefileUsage);
         }
     }
+    #[cfg(not(any(target_os="macos",target_os="linux")))]
     (0, 0)
 }
 
@@ -234,6 +263,9 @@ fn system_memory() -> (u64, u64, u64) {
 fn render_crash_note(line: &mut NoteLine, kind: &str, extra: std::fmt::Arguments<'_>) {
     use std::fmt::Write as _;
     let (word0, word1) = CURRENT_ROOT.try_with(|root| root.get()).unwrap_or((0, 0));
+    #[cfg(target_os="linux")]
+    let (working_set, commit) = (0usize,0usize);
+    #[cfg(not(target_os="linux"))]
     let (working_set, commit) = process_memory();
     let (sys_commit_limit, sys_commit_free, sys_phys_free) = system_memory();
     let unix_ms = std::time::SystemTime::now()

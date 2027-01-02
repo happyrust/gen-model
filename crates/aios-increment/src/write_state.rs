@@ -135,7 +135,7 @@ pub fn render_mark_writing(
     format!(
         "UPSERT {WRITE_STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, status = '{STATUS_WRITING}', \
          start_sesno = {start_sesno}, end_sesno = {end_sesno}, intent = '{}', {index_base}, \
-         started_at = time::now(), finished_at = NONE, updated_at = time::now();{retire_index}",
+         started_at = time::now(), finished_at = NONE, updated_at = time::now(), window_owner = NONE, prior_marker = NONE, prior_tree = NONE;{retire_index}",
         intent.as_str()
     )
 }
@@ -143,12 +143,49 @@ pub fn render_mark_writing(
 pub fn render_mark_finished(dbnum: u32) -> String {
     format!(
         "UPDATE {WRITE_STATE_TABLE}:{dbnum} SET status = '{STATUS_FINISHED}', \
-         finished_at = time::now(), updated_at = time::now();"
+         finished_at = time::now(), updated_at = time::now(), window_owner = NONE, prior_marker = NONE, prior_tree = NONE;"
     )
 }
 
 pub fn render_clear(dbnum: u32) -> String {
     format!("DELETE {WRITE_STATE_TABLE}:{dbnum};")
+}
+
+/// Save the exact previous rows in the same transaction that retires the index.
+/// Only an untouched, pre-business-write window may restore this checkpoint.
+pub async fn begin_window_on(
+    db: &Surreal<Any>, dbnum: u32, start: i32, end: i32, owner: &str,
+) -> anyhow::Result<()> {
+    let statement = render_mark_writing(dbnum, start, end, WriteIntent::ApplyWindow);
+    db.query(format!(
+        "BEGIN TRANSACTION;
+         LET $prior = SELECT * FROM ONLY dbnum_write_state:{dbnum};
+         IF $prior.status = 'writing' {{ THROW 'unresolved prior write' }};
+         LET $tree = SELECT * FROM ONLY tree_idx_state:{dbnum};
+         {statement}
+         UPDATE dbnum_write_state:{dbnum} SET window_owner = $owner,
+             prior_marker = $prior, prior_tree = $tree;
+         COMMIT TRANSACTION;"
+    )).bind(("owner",owner.to_owned())).await?.check()?;
+    Ok(())
+}
+
+/// No change if the marker, data watermark or retired index has changed.
+pub async fn restore_window_on(
+    db: &Surreal<Any>, dbnum: u32, applied: i32, owner: &str,
+) -> anyhow::Result<()> {
+    db.query(format!(
+        "BEGIN TRANSACTION;
+         LET $m = SELECT * FROM ONLY dbnum_write_state:{dbnum};
+         IF $m.status != 'writing' OR $m.intent != 'apply_window' OR $m.window_owner != $owner
+            OR dbnum_watermark:{dbnum}.applied_sesno != {applied}
+            OR record::exists(tree_idx_state:{dbnum}) {{ THROW 'unsafe window restore' }};
+         IF $m.prior_tree != NONE {{ CREATE tree_idx_state:{dbnum} CONTENT $m.prior_tree }};
+         IF $m.prior_marker = NONE {{ DELETE dbnum_write_state:{dbnum} }}
+            ELSE {{ UPDATE dbnum_write_state:{dbnum} CONTENT $m.prior_marker }};
+         COMMIT TRANSACTION;"
+    )).bind(("owner",owner.to_owned())).await?.check()?;
+    Ok(())
 }
 
 pub async fn mark_writing_on(
@@ -442,4 +479,28 @@ mod tests {
         assert!(survivor.is_writing());
         assert_eq!((survivor.start_sesno, survivor.end_sesno), (41, 43));
     }
+    #[tokio::test]
+    async fn yield_restores_only_its_own_marker_and_exact_tree() {
+        let db = database("window_restore").await;
+        db.query("CREATE dbnum_watermark:8000 SET applied_sesno=726;
+            CREATE tree_idx_state:8000 SET sesno=726, layout=2, rows=17, dangling=0, extra=9;")
+            .await.unwrap().check().unwrap();
+        for existing in [false,true] {
+            if existing {
+                mark_writing_on(&db,8000,0,726,WriteIntent::ModelOnly).await.unwrap();
+                db.query(render_mark_finished(8000)).await.unwrap().check().unwrap();
+            }
+            let prior = load_on(&db,8000).await.unwrap();
+            begin_window_on(&db,8000,726,727,"mine").await.unwrap();
+            assert!(restore_window_on(&db,8000,726,"other").await.is_err());
+            assert!(restore_window_on(&db,8000,725,"mine").await.is_err());
+            assert!(begin_window_on(&db,8000,726,727,"other").await.is_err());
+            assert!(load_on(&db,8000).await.unwrap().unwrap().is_writing());
+            restore_window_on(&db,8000,726,"mine").await.unwrap();
+            assert_eq!(load_on(&db,8000).await.unwrap(),prior);
+            let mut row=db.query("SELECT VALUE extra FROM ONLY tree_idx_state:8000").await.unwrap().check().unwrap();
+            assert_eq!(row.take::<Option<i32>>(0).unwrap(),Some(9));
+        }
+    }
+
 }

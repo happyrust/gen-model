@@ -41,6 +41,10 @@ pub struct AgentInfo {
 /// `GET /v1/config`：配置摘要（白名单字段，设计 4.5）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_advice: Option<crate::ResourceAdvice>,
     pub schema: u32,
     pub agent_version: String,
     /// 没有 stack.toml 或没填时是 `null`。
@@ -126,15 +130,18 @@ fn default_database_host() -> String {
     "127.0.0.1".into()
 }
 
-/// `rs-server` 的普华数据中心接口与 MySQL 业务库配置摘要（绝不回传明文密码或令牌）。
+/// `rs-server` 的布置平台数据中心接口与 MySQL 业务库配置摘要（绝不回传明文密码或令牌）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsServerConfigSummary {
     #[serde(default)]
     pub plat_url: String,
     #[serde(default)]
     pub plat_ukey_set: bool,
+    /// 布置平台材料库地址（只填主机名或 IP，端口在 `puhua_database_port`）
     #[serde(default)]
     pub puhua_database_ip: String,
+    #[serde(default)]
+    pub puhua_database_port: String,
     #[serde(default)]
     pub puhua_database_user: String,
     #[serde(default)]
@@ -251,6 +258,8 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数；数不出来是 `null`。
     pub pieces: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_verdict: Option<String>,
 }
 
 /// `GET /v1/dbnums`：库列表（代理里合成，数据库口令只在代理里用）。
@@ -276,8 +285,17 @@ pub struct RoomRow {
     /// 所在的库；后端答不出是 `null`。
     pub dbnum: Option<u32>,
     pub panel_count: u32,
+    /// 登记的边界面板编号。缺省表示后端没有提供完整清单。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_refnos: Option<Vec<String>>,
+    /// 同一代登记面板中没有可用几何的编号。缺省表示未知。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_panel_refnos: Option<Vec<String>>,
     /// 归属构件数（按库里的归属关系去重，不含管道分支本身和直管段）；不知道是 `null`，不是 0。
     pub member_count: Option<u64>,
+    /// 按成员所属设计库汇总。老后端或无法确定时不提供，确定没有构件时给空对象。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_counts_by_dbnum: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 /// 读一次房间清单的结果：代理的 `BackendEvent::Rooms` 直接带它，[`RoomList`] 把它摊在顶层。
@@ -620,6 +638,116 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+/// 能力标识：`POST /v1/config/apply` 按变更影响面热更新配置与单服务选择性重启。
+pub const CAP_CONFIG_APPLY: &str = "config.apply.v1";
+
+/// `POST /v1/config/apply` 中的工程参数补丁（只传需改或当前表单的值）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectPatch {
+    pub e3d_root: Option<String>,
+    pub name: Option<String>,
+    pub dir: Option<String>,
+    pub code: Option<String>,
+    pub mdb: Option<String>,
+    pub e3d_version: Option<String>,
+}
+
+/// `POST /v1/config/apply` 中的房间规则补丁。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomsRulePatch {
+    pub enabled: Option<bool>,
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<u32>,
+    pub extract_rule: Option<String>,
+    pub name_rule: Option<String>,
+}
+
+/// `POST /v1/config/apply` 的请求体：可只传某服务分组的字段，代理按实际变化推导受影响服务并选择性重启。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
+    pub database: Option<u16>,
+    pub backend: Option<u16>,
+    pub rs_server: Option<u16>,
+    pub frontend: Option<u16>,
+    pub loopback_only: Option<bool>,
+    pub database_host: Option<String>,
+    pub database_user: Option<String>,
+    pub database_password: Option<String>,
+    pub rs_plat_url: Option<String>,
+    pub rs_plat_ukey: Option<String>,
+    pub rs_puhua_database_ip: Option<String>,
+    pub rs_puhua_database_port: Option<String>,
+    pub rs_puhua_database_user: Option<String>,
+    pub rs_puhua_database_password: Option<String>,
+    pub rs_mysql_ip: Option<String>,
+    pub rs_mysql_port: Option<String>,
+    pub rs_mysql_user: Option<String>,
+    pub rs_mysql_password: Option<String>,
+    pub project: Option<ProjectPatch>,
+    pub rooms: Option<RoomsRulePatch>,
+    pub dry_run: bool,
+    pub confirm: bool,
+    pub force: bool,
+    pub note: String,
+}
+
+/// 一项实际发生变化的设置（不含密钥明文）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigFieldChange {
+    pub key: String,
+    pub label: String,
+    pub group: String,
+}
+
+/// `POST /v1/config/apply` 的执行方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigApplyMode {
+    #[default]
+    NoChange,
+    Hot,
+    SavedStopped,
+    SelectiveRestart,
+    #[serde(other)]
+    Unknown,
+}
+
+/// 变更影响面与重启计划（`dry_run` 与执行结果共用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyPlan {
+    pub changed_fields: Vec<ConfigFieldChange>,
+    pub affected_services: Vec<SvcName>,
+    pub restart_services: Vec<SvcName>,
+    pub unaffected_running: Vec<SvcName>,
+    pub rooms_hot_update: bool,
+    pub needs_confirm: bool,
+    pub summary: String,
+}
+
+/// `POST /v1/config/apply` 的应答。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyResponse {
+    pub schema: u32,
+    pub agent_version: String,
+    pub ok: bool,
+    pub mode: ConfigApplyMode,
+    pub dry_run: bool,
+    pub plan: ConfigApplyPlan,
+    pub rooms_applied_live: bool,
+    pub job_id: Option<u64>,
+    pub job: Option<crate::jobs::JobInfo>,
+    pub message: String,
+}
+
 /// `ErrorBody::error` 的取值。
 pub mod error_code {
     /// 401：没带令牌或令牌不对（不区分两者）。
@@ -660,6 +788,29 @@ pub mod error_code {
     pub const BROKER_PORT_TAKEN: &str = "broker_port_taken";
     /// 403：这台代理关掉了数据管理的写模式（`agent.toml` 的 `db_write = false`）。
     pub const DB_WRITE_DISABLED: &str = "db_write_disabled";
+    pub const MIGRATION_SESSION_EXPIRED: &str = "migration_session_expired";
     /// 409：目标数据库存储版本号与当前后端期望版本不一致，非强制模式下拒绝覆盖。
     pub const VERSION_MISMATCH: &str = "version_mismatch";
+}
+
+#[cfg(test)]
+mod dbnum_model_receipts {
+    use super::DbnumRow;
+
+    #[test]
+    fn model_status_survives_the_wire_and_old_rows_stay_unconfirmed() {
+        let mut raw = serde_json::json!({
+            "dbnum": 7997, "initialized": true, "db_type": "DESI",
+            "name": "room", "file_size": 42, "pieces": 100
+        });
+        let legacy: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(legacy.model_verdict, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), raw);
+        for verdict in ["in_sync", "not_judged", "behind"] {
+            raw["model_verdict"] = serde_json::json!(verdict);
+            let row: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(row.model_verdict.as_deref(), Some(verdict));
+            assert_eq!(serde_json::to_value(&row).unwrap()["model_verdict"], verdict);
+        }
+    }
 }

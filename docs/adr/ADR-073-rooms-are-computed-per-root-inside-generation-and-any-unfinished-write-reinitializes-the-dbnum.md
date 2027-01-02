@@ -325,6 +325,10 @@ D2 的论证原文是「不整枚扣住 `model_sesno`：一次持久的房间失
   `get_room_nodes` 只读 `room_relate`——所以看不见）。落法：`MemoryRoomCalculator::render_panel_topology_statements(panel)`（与逐根路径对
   面板元素写的同一句：先删指向它的旧入边，在册再写回本代的），`model_db_adapter::render_recalc_panel_topology_statements(rooms, panels)`
   对链上每一块 `recalc` 面板渲一次（按本任务计算器的在册视图 = 链尾那一代；面板 refno 序、去重），拼在各段面板级语句之后、同进最后一笔。
+  **2026-12-17 补充。** FRMW 改名会改变面板本身的成员资格。退出房间定义后，结构板自身也须按祖先链折到生成根，
+  即使没有新盒、原来没有任何成员。恢复房间面板身份时，定向重算须在最后一笔清掉这块板作为普通构件留下的
+  `room_relate` 入边，沿用逐根发布的 D9 保护集。跨多个换代段时，两处都按最终冻结的计算器判断面板身份。
+  AMS 8000 的 1941、1945 两个会话分别覆盖退出与恢复，普通和突发合并回放都逐行核对三张房间表。
   **2026-09-19 追记（F3，常驻代号回到旧值时中间那一代生成的根没人补——投影里 ACK 的代号就是欠账的证据）。** 同一遍复审的第三条：
   代号是输入摘要、**不单调**（D12）。形状：库上盖 g1 → 一块 PANE 的 `.mesh` 暂时读不出（重建 → g2；`PanelDelta::between` 只遍历
   `new.panels`，进保护集这一段是**空段、不进账本**）→ 期间「显示模型」`/model/ensure` 按 g2 重生成若干根（准入拿 ACK 代号对
@@ -896,9 +900,11 @@ flush 的 `room_stage` 过三道闸（代号 == 此刻计算器代号、构件�
 
 写入标记（ADR-072 D1）保留，它回答的仍是「这个库有没有一次没写完的任务」。**处置只有一种**：启动水化段或任务开工前见到
 `dbnum_write_state.status = writing`（五类意图 `initialize / apply_window / model_only / room_only / reinitialize` 一律），
-**本批就地转 Reinitialize**——改本批 `intent` 为 `Reinitialize` 并带 `reinit_requested`，走 `execute_one_dbnum` 冻结点的
-`wipe_reinit`（`wipe_dbnum_for_reinit` 整库清空：数据、模型、房间边、`gen_root`、两枚水位归零、`state_revision + 1`、spatial epoch 递增），
-再按首次导入重新解析当前文件 → 整库模型（含逐根房间）。不再按 `(dbnum, sesno > S)` 谓词删除、不再排 S→T 重放。
+**本批就地转 Reinitialize**，原因记为 `interrupted_write`，保留独立的模型请求。worker 在同库锁内读取原标记，
+按冻结源校验文件身份、会话链和目标页锚点。等待写锁并收集好删除范围后，`wipe_frozen_dbnum_for_reinit_on`
+再次复核，通过才写入新标记并清理数据、模型、房间边、生成根和水位。随后按首次导入解析冻结目标，生成模型及逐根房间。
+
+同一世代追加的会话不进入本轮。旧会话页或索引根页变化时，原令牌失效，重新发现后再决定是否重建。开工前核验失败保留旧标记、树索引和业务数据。若已开工且清库或重建失败，跳过普通任务收尾，保留恢复依据。人工回退解除后仍需兑现显式模型请求。
 
 进程内连带（R0 实位，实施时必补）：整库 wipe 之后必须作废该库的水位镜像、`GeometryBaseline`、一致性普查缓存，清空模型投影
 （`restore_dbnum` 一侧），空间树置脏——原 `rollback_to_watermark` 的 wipe 分支提前 return，这几句一句没跑到。
@@ -1093,3 +1099,8 @@ ADR-011 §8 / §10；ADR-048 D3；ADR-041 §5 与「不做」；CONTEXT.md 词�
   在 `await_units_durable` 与房间重算之后补；「后」拍不到时连「前」一起摘（`unit_room_snapshot.rs:1-11`；
   `batch_worker.rs:1896-1919,4463-4470,4728-4736`）。
 
+
+
+## 2026-12-18 增量任务恢复
+
+共享房间参照刷新失败或退避期间停止复用旧计算器。几何可以完成，房间单独登记待补算库、目标会话和修订号。成功复核共享参照后按库补算，核对覆盖范围、双水位、常驻代号和修订号，事务内盖章并删除对应欠账。清扫器先复核参照再持清扫锁，避免与手动重建反向等锁。

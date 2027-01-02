@@ -144,20 +144,24 @@ pub async fn element_rooms(
         .get()
         .await
         .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
-    crate::room_membership_api::element_rooms(
+    let overlay=crate::room_assignments::overlay(&state).await?;
+    let skip=overlay.holders();
+    let mut reply=crate::room_membership_api::element_rooms(
         refno,
         tree,
         aios_database::options::data_face().is_read_through(),
+        &skip,
     )
     .await
-    .map(Json)
     .map_err(|error| {
         if error.is::<crate::room_membership_api::ContainerScope>() {
             ApiError::container(format!("{error:#}"))
         } else {
             ApiError::from_domain_on(&state.increment, error)
         }
-    })
+    })?;
+    overlay.finish_element(refno.refno(),&mut reply).await?;
+    Ok(Json(reply))
 }
 
 pub(crate) fn empty_arguments() -> Value {
@@ -176,3 +180,113 @@ pub(crate) fn resolve_identity<'a>(
     Ok(&state.identity)
 }
 
+pub(crate) const MAX_COLOUR_FACTS_KEYS: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColourFactsRequest {
+    #[serde(flatten)]
+    identity: ProjectReq,
+    refnos: Vec<String>,
+    #[serde(default)]
+    expected_sessions: std::collections::BTreeMap<u32, u32>,
+}
+
+impl ColourFactsRequest {
+    fn ids(&self) -> Result<Vec<RefU64>, ApiError> {
+        if !(1..=MAX_COLOUR_FACTS_KEYS).contains(&self.refnos.len())
+            || self.expected_sessions.len() > MAX_COLOUR_FACTS_KEYS
+            || self
+                .expected_sessions
+                .iter()
+                .any(|(&db, &s)| db == 0 || s == 0)
+        {
+            return Err(ApiError::bad_request(
+                "配色批次应包含 1 至 512 个构件，库号与会话号必须为正数",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.refnos
+            .iter()
+            .map(|raw| {
+                let id = crate::site_access::parse_ref(raw)?;
+                if aios_e3d_record::refno_route::refno_dbnum(id).is_none() || !seen.insert(id) {
+                    return Err(ApiError::bad_request("配色构件编号无效或重复"));
+                }
+                Ok(id)
+            })
+            .collect()
+    }
+}
+
+/// POST /api/v1/model/colour-facts. Never start the attribute backup worker on a read.
+pub async fn colour_facts(
+    State(state): State<AppState>,
+    Json(req): Json<ColourFactsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = resolve_identity(&state, &req.identity)?;
+    let ids = req.ids()?;
+    let project = identity.project.clone();
+    let mdb = identity.mdb.clone();
+    tokio::task::spawn_blocking(move || {
+        aios_database::e3d_direct::element_attributes::colour_facts(
+            &project,
+            &mdb,
+            &ids,
+            &req.expected_sessions,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::from_domain(anyhow::anyhow!("colour read failed: {error}")))?
+    .map(Json)
+    .map_err(|e| ApiError::from_domain_on(&state.increment, e))
+}
+
+#[cfg(test)]
+mod colour_facts_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_a_bounded_set_of_identifiers_and_positive_sessions() {
+        let parse = |v| serde_json::from_value::<ColourFactsRequest>(v);
+        let req = parse(json!({
+            "project":"test", "mdb":"/ALL", "namespace":"unit",
+            "refnos":["=24383/42"], "expected_sessions":{"7999":56}
+        }))
+        .unwrap();
+        assert_eq!(req.ids().unwrap(), [RefU64::from_two_nums(24383, 42)]);
+        assert_eq!(req.expected_sessions[&7999], 56);
+        for refs in [
+            json!([]),
+            json!(["1/1", "=1/1"]),
+            json!(["0/0"]),
+            json!(["1/1 OR TRUE"]),
+        ] {
+            assert!(parse(json!({"refnos": refs})).unwrap().ids().is_err());
+        }
+        for n in [512, 513] {
+            let refs: Vec<_> = (1..=n).map(|id| format!("1/{id}")).collect();
+            assert_eq!(
+                parse(json!({"refnos":refs})).unwrap().ids().is_ok(),
+                n == 512
+            );
+        }
+        for sessions in [json!({"0":4}), json!({"1":0})] {
+            assert!(
+                parse(json!({"refnos":["1/1"],"expected_sessions":sessions}))
+                    .unwrap()
+                    .ids()
+                    .is_err()
+            );
+        }
+        assert!(parse(json!({"refnos":["1/1"],"expression":"ANY"})).is_err());
+        assert!(parse(json!({"refnos":["1/1"],"expected_sessions":{"1":"4"}})).is_err());
+    }
+
+    #[test]
+    fn advertises_both_colour_facts_limits() {
+        let capabilities = crate::handlers::model_capabilities();
+        assert_eq!(capabilities["colour_facts_version"], 2);
+        assert_eq!(capabilities["colour_facts_max_keys"], MAX_COLOUR_FACTS_KEYS);
+    }
+}

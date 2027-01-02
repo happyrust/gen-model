@@ -9,12 +9,15 @@ OnceCell、SUL_DB 是全局连接，所以 SurrealDB 实例与执行层初始化
 
 - **离线档**（`-m offline`）：只吃仓内 issue-019 夹具与打桩 HTTP 服务，不连
   SurrealDB、不碰项目目录、不做任何初始化——CI 唯一能跑的一档。
-- **在线档**（默认全跑）：对 conftest 自起的一次性内存 SurrealDB 跑净窗口 A/B、
+- **在线档**（默认全跑）：对 conftest 自起的一次性 rocksdb SurrealDB 跑净窗口 A/B、
   回退重初始化等要真库的用例，需要 `bin/surreal.exe` 与 testbed 项目副本。
 
 隔离与残留纪律：
-- SurrealDB 用 bin/surreal.exe（fork 2.1.4）的一次性内存实例 @8071，进程退出
-  即全部丢弃；8009 / 8019 / 9099 一概不碰。端口被占直接 skip 并说明。
+- SurrealDB 用 bin/surreal.exe（fork 2.1.4）的一次性 rocksdb 实例 @8071，数据在
+  target/pytest-surreal 下、session 前后清空；进程放进 Windows Job，提交内存硬上限
+  默认 2048 MB（AIOS_PYTEST_SURREAL_MEM_MB），结束时打印峰值。内存后端只增不还，
+  反复整库重建会涨到 7 GB 以上，所以不再用。8009 / 8019 / 9099 一概不碰。端口被占
+  直接 skip 并说明。
 - full_init 的 load_project_tree_verified / 空间树落盘会在仓库根写
   accel_tree_{project}.bin(.meta.json)——与真实项目树文件同名。session 开始前
   把已存在的挪到 .bak-roomtest，结束后删掉测试产物并挪回来，谁的都不毁。
@@ -23,8 +26,10 @@ OnceCell、SUL_DB 是全局连接，所以 SurrealDB 实例与执行层初始化
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -47,6 +52,19 @@ CONFIG = Path(os.environ.get("AIOS_ROOMTEST_CONFIG", TESTS / "DbOption-roomtest"
 CI_CONFIG = TESTS / "DbOption-ci"
 SURREAL_EXE = REPO_ROOT / "bin" / "surreal.exe"
 SURREAL_PORT = 8071
+# 在线档默认 rocksdb，与部署同档；数据目录在 ./target 下（已忽略），session 前后清空。
+SURREAL_DATA_DIR = REPO_ROOT / "target" / "pytest-surreal" / f"rocksdb-{SURREAL_PORT}"
+# 数据库进程提交内存硬上限（MB），AIOS_PYTEST_SURREAL_MEM_MB 可覆写，0 = 不设上限只记峰值。
+SURREAL_MEMORY_LIMIT_MB = int(os.environ.get("AIOS_PYTEST_SURREAL_MEM_MB", "2048"))
+# RocksDB 缓存要装进上面的上限：512 MiB block cache + 2×64 MiB memtable，其余留给
+# SurrealDB 自身。同名环境变量已设时以环境变量为准。
+SURREAL_ROCKSDB_ENV = {
+    "SURREAL_ROCKSDB_BLOCK_CACHE_SIZE": str(512 << 20),
+    "SURREAL_ROCKSDB_WRITE_BUFFER_SIZE": str(64 << 20),
+    "SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER": "2",
+    "SURREAL_ROCKSDB_MAX_OPEN_FILES": "256",
+    "SURREAL_ROCKSDB_BACKGROUND_FLUSH": "true",
+}
 MESH_DIR = TESTS / ".meshes"
 
 if os.environ.get("AIOS_NET_AB") == "1" and "GEN_MODEL_RUN_DIR" not in os.environ:
@@ -157,6 +175,77 @@ def _port_in_use(port: int) -> bool:
         return probe.connect_ex(("127.0.0.1", port)) == 0
 
 
+class _BasicLimit(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _ExtendedLimit(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _BasicLimit),
+        ("IoInfo", ctypes.c_uint64 * 6),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+_JOB_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_LIMIT_PROCESS_MEMORY = 0x100
+_JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+def _cap_process_memory(proc: subprocess.Popen, limit_mb: int):
+    """把 surreal 放进 Windows Job：提交内存硬上限 + 句柄关闭即杀；返回 job 句柄。
+
+    超限时 surreal 的分配直接失败、进程退出，用例随之报连接错误——宁可红也不让它
+    悄悄吃满整机。limit_mb=0 只建 job 记峰值、不设上限。非 Windows 返回 None。
+    """
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _ExtendedLimit()
+    info.BasicLimitInformation.LimitFlags = _JOB_LIMIT_KILL_ON_JOB_CLOSE
+    if limit_mb > 0:
+        info.BasicLimitInformation.LimitFlags |= _JOB_LIMIT_PROCESS_MEMORY
+        info.ProcessMemoryLimit = limit_mb << 20
+    if not kernel32.SetInformationJobObject(
+        ctypes.c_void_p(job), _JOB_EXTENDED_LIMIT_INFORMATION,
+        ctypes.byref(info), ctypes.sizeof(info),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc._handle))):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return job
+
+
+def _job_peak_memory_mb(job) -> int | None:
+    if job is None:
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    info = _ExtendedLimit()
+    if not kernel32.QueryInformationJobObject(
+        ctypes.c_void_p(job), _JOB_EXTENDED_LIMIT_INFORMATION,
+        ctypes.byref(info), ctypes.sizeof(info), None,
+    ):
+        return None
+    return info.PeakProcessMemoryUsed >> 20
+
+
 def _wait_port(port: int, timeout: float = 30.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -168,7 +257,7 @@ def _wait_port(port: int, timeout: float = 30.0) -> bool:
 
 @pytest.fixture(scope="session")
 def surreal():
-    """一次性内存 SurrealDB @8071，session 结束杀进程（内存后端零残留）。"""
+    """一次性 rocksdb SurrealDB @8071，内存受 Job 硬上限约束；session 结束杀进程并删数据目录。"""
     if not SURREAL_EXE.exists():
         pytest.skip(f"缺 {SURREAL_EXE}（仓库自带 fork 2.1.4 服务端）")
     if _port_in_use(SURREAL_PORT):
@@ -177,6 +266,9 @@ def surreal():
             " surreal，或有人手动起了 8071）"
         )
     log_path = TESTS / ".surreal-roomtest.log"
+    shutil.rmtree(SURREAL_DATA_DIR, ignore_errors=True)
+    SURREAL_DATA_DIR.parent.mkdir(parents=True, exist_ok=True)
+    env = {**SURREAL_ROCKSDB_ENV, **os.environ}
     with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             [
@@ -185,19 +277,31 @@ def surreal():
                 "--user", "root",
                 "--pass", "root",
                 "--bind", f"127.0.0.1:{SURREAL_PORT}",
-                "memory",
+                f"rocksdb:{SURREAL_DATA_DIR}",
             ],
             cwd=str(REPO_ROOT),
+            env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
+    job = _cap_process_memory(proc, SURREAL_MEMORY_LIMIT_MB)
     if not _wait_port(SURREAL_PORT):
         proc.kill()
         proc.wait()
         pytest.skip(f"SurrealDB 没能在 30s 内监听 {SURREAL_PORT}，日志见 {log_path}")
     yield proc
+    exit_code = proc.poll()
+    peak_mb = _job_peak_memory_mb(job)
     proc.kill()
     proc.wait()
+    report = (
+        f"[surreal@{SURREAL_PORT}] rocksdb peak_commit={peak_mb} MB"
+        f" limit={SURREAL_MEMORY_LIMIT_MB or 'off'} MB exited_early={exit_code is not None}"
+    )
+    with open(log_path, "a", encoding="utf-8") as log:
+        log.write(report + "\n")
+    sys.__stderr__.write("\n" + report + "\n")
+    shutil.rmtree(SURREAL_DATA_DIR, ignore_errors=True)
 
 
 def _shelve_existing_tree_files() -> list[tuple[Path, Path]]:

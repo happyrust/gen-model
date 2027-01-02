@@ -1,12 +1,12 @@
 # ADR-091：数据库架构版本是一条整库记录，旧数据一律按重新生成处理
 
 - 状态：已采纳（2026-10-28）。同日两次修订：先由「每 dbnum 一列 + 每行一格」收成
-  「整库一条记录」；再改为「只在进程启动时全局核对，升级走一键入口」，见下文
-  「修订记录」。
+  「整库一条记录」；再改为「只在进程启动时全局核对，升级走一键入口」。
+  **2026-12-08 第三轮修订**：版本定义统一收口在 `aios_core`（`MODEL_STORAGE_VERSION` 与 `CURRENT_SCHEMA_VERSION`），彻底移除 `storage_upgrade` 与 `POST /api/v1/storage-version/upgrade`，`aios-database` 与 `rs-server` 启动**仅做数据库版本兼容性检查**；全新空库在 `aios-database` 启动写 `pe` 之前即刻写入 `storage_version:current`，见下文「修订记录」。
 - 文件名保留 `model-storage-version-is-per-dbnum-…`：它记录的是这篇 ADR 的起点
   （曾经把号摊到每个 dbnum 上）。现行语义以正文为准——**不是 per-dbnum**。
 - 相关：`aios_core::model_storage`、`gen-model/src/data_interface/storage_version_reconcile.rs`、
-  `gen-model/src/data_interface/storage_upgrade.rs`、`gen-model/src/data_interface/startup_reconcile.rs`、
+  `gen-model/src/data_interface/startup_reconcile.rs`、
   `gen-model/src/data_interface/task_end.rs`、`gen-model/src/data_interface/fast_delete.rs`、
   `gen-model/src/data_interface/dbnum_state.rs`、`rs-server/src/db_mode.rs`、
   `vendor/old-aios-core/src/rs_surreal/geom.rs`、
@@ -37,9 +37,9 @@
 
    ```text
    storage_version:current = {
-       version: 1,      // 数据库架构版本，与 MODEL_STORAGE_VERSION 同值
+       version: 1,      // 数据库架构版本，与 aios_core::MODEL_STORAGE_VERSION 同值
        shape:   "…",    // 这一版的架构说明（人读）
-       rebuild: "…",    // 改版本号之后必须做的事（人读，指向升级入口）
+       rebuild: "…",    // 历史兼容说明字段（人读）
    }
    ```
 
@@ -50,36 +50,25 @@
    判「老库」只看这一条记录。**「没有 `pe_ptset` 行」不等于老库**——一根还没按新版发布过、
    或者这件本来就没有 P 点，都会没有行。
 
-4. **版本只在进程启动时全局核对一次。**
-   - gen-model 启动时读 `storage_version:current`，不匹配只点名：日志、`/health.storage_version`
-     （`upgrade_required = true`）与运维面板横幅；**不阻断启动、不自动排队**。
-   - rs-server 启动时读同一条记录，不匹配**拒绝启动**，错误文本带稳定码
-     `MODEL_STORAGE_VERSION_MISMATCH` 与「请用 aios-database 升级数据库」。
-     开发机可用 `AIOS_STORAGE_VERSION_CHECK=warn` 临时降成告警（默认严格）。
+4. **版本只在进程启动时全局核对一次（仅检查兼容性，不触发升级）。**
+   - 版本常量（模型架构 `MODEL_STORAGE_VERSION` 与 SurrealQL 函数库 `CURRENT_SCHEMA_VERSION`）统一定义在 `aios_core`，写入同一个 `storage_version:current` 记录，确保 `aios-database` 与 `rs-server` 使用完全一致的基准版本。
+   - gen-model 启动早期（向 `pe` 写任何必备库/房间数据前）检查 `storage_version:current`：
+     - 全新空库（既无 `version` 记录也无 `pe` 行）立即写入当前 `MODEL_STORAGE_VERSION` 并刷新 `/health.storage_version`；若早期写库遇到瞬态错误，由 `run_batch_worker` 主循环无门槛直接重试补写。
+     - 已有数据但缺记录或版本不匹配时只报告兼容检查未通过（日志、`/health.storage_version` 与运维面板），**不阻断自身启动、不触发升级、不覆盖已有记录**。
+   - rs-server 启动时只读核对 `storage_version:current`（同时核对模型架构 `version` 与函数库 `schema_version`），严格模式下任意不兼容（缺记录、更旧或更新）**直接拒绝启动**，错误文本带稳定码 `MODEL_STORAGE_VERSION_MISMATCH` / `SURREAL_SCHEMA_MISMATCH`，**彻底移除 `storage_upgrade` 闸门与后台升级器**。开发机可用 `AIOS_STORAGE_VERSION_CHECK=warn` 临时降成告警（默认严格）。
    - **运行期不对任何表、任何查询、任何 SurrealQL 函数做版本判断。** SurrealQL 的
      `fn::pe_ptset_of` 不再 `THROW`；aios_core 的 `query_*_point_map` 不再带版本列、
      不再 `check`；rs-server 的 409 映射与文本解析整段删除。没有行就是 NONE / 空集。
-   - `ModelStorageVersionMismatch` 保留给启动核对；去掉 `dbnum` 字段，`Display` 与
-     `rebuild_hint()` 都指向升级入口。
+   - `ModelStorageVersionMismatch` 保留给启动核对。
 
-5. **升级 = 清空旧数据 → 重新解析 → 重新生成模型**，走一键入口
-   `POST /api/v1/storage-version/upgrade`：
+5. **已彻底下线在线升级入口：**
 
-   - 体 `{ project?, mdb?, namespace?, dbnums?: [u32] }`；缺省名单 = 当前 MDB 声明的
-     全部设计库 ∩ 监听范围，显式名单必须是这个范围的子集。
-   - 逐库排既有的 `intent=reinitialize` 批次（复用 `manual_update` 的逐库入口，
-     不另写清库 / 解析 / 生成路径）。
-   - 进度写在 `storage_upgrade:current`：`target_version / requested / done / failed /
-     started_at / finished_at`，另有完成判定所需的 `tasks` 与 `full_scope`。
-   - 只有**全部请求的库都 `Succeeded` 且请求集就是全范围**时才写 `storage_version:current`。
-     部分名单只更新进度，不写版本——那会把一份仍然老形状的库冒充成新版。
-   - 判定放在数据批次 worker 的空闲轮与 `/health` 的按需刷新里，不在 handler 里等。
+   - `aios-database` 的 `storage_upgrade` 模块、`POST /api/v1/storage-version/upgrade` 路由、`storage_upgrade:current` 进度表及 `/health.storage_version.upgrade` 均已删除；
+   - `rs-server` 的 `storage_upgrade` 模块、`POST /api/metadata/database/upgrade` 及前端升级按钮均已删除；
+   - 版本不兼容时只保留启动检查报错，通过对齐双服务版本或备份数据目录重起新库解决。
 
-6. **写入时机收口。** `storage_version:current` 不再随单库 `model_sesno` 水位盖章写
-   （`task_end.rs` 那一笔已删）。只有两种写入：
-   - 全部库升级完成（上面第 5 条）；
-   - 全新空库从零初始化完成（D-7）：启动时既没有版本记录、也没有任何 `pe` 行，
-     `model_ready` 第一次翻真时自动写。老库不碰。
+6. **写入时机收口。** `storage_version:current.version` 只在以下场景写入：
+   - **全新空库启动写入（唯一自动写入路径）**：`aios-database` 在启动写 `pe` 前确认既无版本记录也无 `pe` 行后立即落库（瞬态失败时由 `run_batch_worker` 主循环无额外门槛直接重试）；已有 `pe` 行却缺版本或异版本的库绝不自动写入或覆盖。
 
 ## 修订记录
 
@@ -107,6 +96,18 @@ Plannotator 批注指出：这个号指的是**整个数据库的架构版本**�
   （它只重算模型、不清旧数据）。
 - 版本核对只剩两处，且都在进程启动：gen-model 点名放行、rs-server 拒绝启动。
 
+### 第三轮（2026-12-08）：启动仅做兼容性检查，不触发升级，空库启动即落版本
+
+此前 D-7 将空库写入 `storage_version:current` 延迟到 `batch_worker` 首次 `model_ready` 翻真，存在两处隐患：一是在写 `pe` 之后、`model_ready` 之前发生进程崩溃或重启时，`pe` 已非空且内存中空库状态丢失，重启后全新空库被永久误判为老库；二是 `rs-server` 缺省会因版本未写入进入 `Waiting` 或触发后台自动升级。
+
+经 2026-12-08 用户拍板收口：
+
+- 版本唯一标准在 `aios_core` 中定义（`MODEL_STORAGE_VERSION` 与 `CURRENT_SCHEMA_VERSION`），保证 `aios-database` 与 `rs-server` 共用同一版本定义；
+- 两个服务均在启动时对数据库版本进行兼容性检查，**并彻底移除 `storage_upgrade` 升级流水线与升级接口**；
+- `aios-database` 对确认的全新空库（无 `version` 且无 `pe` 行）在写入任何 `pe` 前立即写入 `storage_version:current`；若当时写库瞬态失败，由 `run_batch_worker` 主循环直接补写重试，不绑定 `model_ready`；
+- `rs-server` 启动版本或函数库校验失败时直接拒绝启动；
+- `deploy-dash` 首次自动暂停（`pending_initial_pause`）改为等待 `caught_up && startup_settled`（避免提前暂停卡住 `data-wait`），`deploy-dash` / `stack.ps1` / `stack.sh` 统一优先暴露明确版本不兼容状态并移除升级分支。
+
 ## 为什么是并列而不是扩展 `data_face_signature`
 
 `data_face_signature:current.schema_version` 记的是「这个库归谁、是什么数据面」，
@@ -127,19 +128,15 @@ Plannotator 批注指出：这个号指的是**整个数据库的架构版本**�
 字段增删或改类型、点号的键语义变化、坐标单位或参考系变化。改读法但形状没变不加。
 动 `MODEL_STORAGE_VERSION` 时必须同时改 `SHAPE_NOTE` 与 `REBUILD_NOTE`。
 
-## 为什么不静默重建
+## 为什么不静默重建（以及 2026-12-08 收口为纯兼容检查）
 
-与 `generator_reconcile`（发现生成器变了就自动整库重排）刻意不同：架构升级会清空并重新解析
-全部旧数据，量级与影响面远大于换生成器版本，时机必须由人挑。所以不做「发现不匹配就自动排队」，
-而是**不静默重建，提示后一键升级**：启动日志 + `/health` 标红 + 运维面板横幅，按钮二次确认
-并列出将被清空的库。rs-server 在升级完成前拒绝启动——记录还没写，它没有可读的证据。
+与 `generator_reconcile`（发现生成器变了就自动整库重排）刻意不同：架构变更涉及全库旧数据兼容性，绝不在进程启动或检测时静默清空或自动升级。按照 2026-12-08 第三轮修订，统一由 `aios_core` 声明版本号并彻底移除在线 `storage_upgrade` 流水线：两服务启动均只做版本兼容性检查，版本不一致时 `gen-model` 标出不兼容、`rs-server` 直接拒绝启动。
 
 ## 后果
 
-- 升级到新架构后，**所有未升级的库都读不懂**：gen-model 启动点名、rs-server 拒绝启动。
+- 升级到新架构后，**所有不兼容的库都读不懂**：gen-model 启动点名、rs-server 拒绝启动。
   这是有意为之：宁可显式拒绝，不要静默空集。
-- 升级会清空旧数据并重新解析、生成，期间该库不可用；部分名单完成也不写版本记录，
-  `/health.storage_version.upgrade` 会一直显示还差哪些库。
+- `storage_upgrade` 模块、升级清库入口与进度表已全部移除；重来新库时由运维按 `stack down` 改名留底后重启空库初始化。
 - 版本记录是新增表，老库没有它即「前版本化」，对旧代码无害；回退只需 `git revert`。
   曾经写过 `dbnum_watermark.model_storage_version` 与 `pe_ptset.storage_version` 的库，
   那两处残留列不再被读，`CONTENT` 写会自然把它们挤掉。
@@ -154,4 +151,3 @@ Plannotator 批注指出：这个号指的是**整个数据库的架构版本**�
 - 没有数据迁移脚本：旧数据不转换，按重新生成处理。
 - 没有把版本号做进 `inst_relate` 的 `pts` 槽位（该槽位沿 ptset 计划 D6 恒为 NONE）。
 - 没有处理 `common.surql` / `material_common.surql` 里其它跨仓重名函数（本 ADR 只覆盖 ptset 相关三件）。
-- 「哪些 dbnum 还没升级」不再由版本记录回答；进度在 `storage_upgrade:current`。

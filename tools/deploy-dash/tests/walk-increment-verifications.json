@@ -1,0 +1,112 @@
+[
+  {
+    "op": "size",
+    "w": 1440,
+    "h": 980
+  },
+  {
+    "op": "clearlogs"
+  },
+  {
+    "op": "goto",
+    "url": "${AGENT_URL}/",
+    "settle": 1200
+  },
+  {
+    "op": "click",
+    "sel": "#login-password"
+  },
+  {
+    "op": "typefile",
+    "file": "${MOCK_ROOT}/walk-login.txt"
+  },
+  {
+    "op": "key",
+    "key": "Enter",
+    "settle": 1300
+  },
+  {
+    "op": "eval",
+    "js": "window.waitForAudit = async check => { const until = Date.now()+10000; while (Date.now()<until) { if(check()) return true; await new Promise(resolve=>setTimeout(resolve,100)); } return false; }; true"
+  },
+  {
+    "op": "click",
+    "sel": "[data-view=queue]",
+    "settle": 1200
+  },
+  {
+    "op": "click",
+    "sel": "[data-q-mode=verify]"
+  },
+  {
+    "op": "expect",
+    "label": "显示模拟批次和三类校核状态",
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-batches')?.textContent.includes('有差异') && document.querySelector('.rvm-verify-batches')?.textContent.includes('8000'))"
+  },
+  {
+    "op": "click",
+    "sel": ".rvm-verify-tools button.primary"
+  },
+  {
+    "op": "expect",
+    "label": "开启后提示下一批生效",
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify')?.textContent.includes('下一个增量批次生效'))"
+  },
+  {
+    "op": "click",
+    "sel": ".rvm-verify-batches button"
+  },
+  {
+    "op": "expect",
+    "label": "模拟位置差异和诊断列",
+    "js": "window.waitForAudit(() => ['1900','1400','增量更新','世界位置不一致'].every(t=>document.querySelector('.rvm-verify-detail')?.textContent.includes(t)))"
+  },
+  {
+    "op": "eval",
+    "js": "(() => { const select = document.querySelector('[aria-label=\"核对结果\"]'); select.value='true'; select.dispatchEvent(new Event('change')); select.form.requestSubmit(); })()"
+  },
+  {
+    "op": "expect",
+    "label": "只看缺证时不混入明确差异",
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-detail')?.textContent.includes('没有符合条件的差异明细'))"
+  },
+  {
+    "op": "eval",
+    "js": "(() => { const select = document.querySelector('[aria-label=\"核对结果\"]'); select.value='false'; select.dispatchEvent(new Event('change')); select.form.requestSubmit(); })()"
+  },
+  {
+    "op": "expect",
+    "label": "只看差异并显示当前轮次的统计",
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-detail')?.textContent.includes('世界位置不一致') && document.querySelector('[aria-label=\"所选执行结果\"]')?.textContent.includes('第 1 次'))"
+  },
+  {
+    "op": "shot",
+    "path": "verification.png",
+    "sels": [
+      "#view-queue"
+    ],
+    "pad": 6
+  },
+  {
+    "op": "click",
+    "sel": ".rvm-verify section:last-child .rvm-verify-tools button"
+  },
+  {
+    "op": "expect",
+    "label": "原执行保留并产生重验结果",
+    "js": "window.waitForAudit(() => document.querySelector('[aria-label=\"执行历史\"]')?.options.length===3)"
+  },
+  {
+    "op": "click",
+    "sel": ".rvm-verify-tools button.ghost"
+  },
+  {
+    "op": "expect",
+    "label": "已关闭仍可读取历史",
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify')?.textContent.includes('已关闭') && !!document.querySelector('.rvm-verify-detail'))"
+  },
+  {
+    "op": "noexceptions",
+    "label": "校核页无未捕获异常"
+  }
+]

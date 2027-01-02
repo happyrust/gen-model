@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "agent_version": "0.2.6",
+  "job_id": 23,
+  "job": {
+    "id": 23, "kind": "db_migration", "args": {}, "state": "running", "label": "数据迁移（1 张表）",
+    "exit_code": null, "message": "", "busy_reasons": [],
+    "queued_at": "2026-12-16T12:21:00+08:00", "started_at": "2026-12-16T12:21:00+08:00", "finished_at": null,
+    "by": "web-dashboard", "from": "<客户端地址>", "confirm": true, "note": "",
+    "output_lines": 0, "output_file": "<根>/run/gui/jobs/23.log",
+    "progress": { "done": 0, "total": 1, "step": "" }, "result": null,
+    "migration": {
+      "tables": [
+        { "name": "review_tasks", "replace": false, "total": 102, "inserted": 0, "replaced": 0, "skipped": 0, "created": false, "state": "pending", "message": "" }
+      ]
+    }
+  }
+}

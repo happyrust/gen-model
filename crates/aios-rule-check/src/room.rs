@@ -35,6 +35,24 @@ pub struct RoomBlock {
     pub missing_panels: usize,
 }
 
+impl RoomBlock {
+    /// A partial union remains useful for inspection, never for a room verdict.
+    pub(crate) fn evaluation_bounds(&self) -> Option<Aabb> {
+        self.aabb.filter(|_| self.missing_panels == 0)
+    }
+
+    pub(crate) fn record_gap(&self, coverage: &mut crate::coverage::Coverage) {
+        let code = if self.aabb.is_none() { "missing_room_bounds" } else { "missing_room_panels" };
+        if coverage.unit == "room" {
+            coverage.miss(code, 1);
+        } else {
+            // A missing room is not a known number of unchecked trays.
+            coverage.reason(code, 1);
+        }
+        coverage.unchecked_rooms.push(self.room_num.clone());
+    }
+}
+
 /// 房间语义视图：块表 + 面板反查。物项→房间走持久化边、不在这层判。
 #[derive(Debug, Default)]
 pub struct RoomSemantics {

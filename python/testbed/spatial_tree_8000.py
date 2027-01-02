@@ -244,9 +244,9 @@ def _pointer_rows(aios_db) -> list[dict]:
     检查对存量库跑就会误报。
     """
     return aios_db.db.query(
-        "SELECT record::id(in) AS refno, record::id(aabb) AS hash, aabb.d AS box "
+        "SELECT record::id(in) AS refno, record::id(id) AS hash, aabb_d AS box "
         "FROM inst_relate WHERE !type::is::array(record::id(id)) "
-        "AND in.deleted != true AND world_trans.d != none AND aabb.d != none;"
+        "AND in.deleted != true AND world_trans_d != none AND aabb_d != none;"
     )[0]
 
 

@@ -650,21 +650,31 @@ impl PhaseCoordinator {
         self.allows_dbnum(phase, epoch_id, None)
     }
 
-    pub fn allows_dbnum(&self, phase: DataPhase, epoch_id: u64, dbnum: Option<u32>) -> bool {
-        if epoch_id == 0 {
-            return true;
+    /// 有明确生命周期的工作不按“前置阶段停滞”报警。派发和观测共用同一判定。
+    pub(crate) fn active_gate(&self, phase: DataPhase) -> Option<&'static str> {
+        if self.model_in_flight {
+            Some("full_model")
+        } else if self.design_blocked_until_resident_ready && phase != DataPhase::Meta {
+            Some("room_resident")
+        } else {
+            None
         }
-        if self.design_blocked_until_resident_ready && phase != DataPhase::Meta {
+    }
+
+    pub fn allows_dbnum(&self, phase: DataPhase, epoch_id: u64, dbnum: Option<u32>) -> bool {
+        if self.active_gate(phase).is_some()
+            || self.blockers.iter().any(|blocker| blocker.blocks(phase, dbnum))
+        {
             return false;
+        }
+        if epoch_id == 0 {
+            // 独立补算不计入清单，不要求存在同阶段的数据行，但仍须等前置库完成。
+            return self.current_phase.is_none_or(|current| current >= phase)
+                && (self.epoch_id == 0 || self.status != InitializationStatus::Discovering);
         }
         epoch_id == self.epoch_id
             && self.status == InitializationStatus::Running
             && self.current_phase == Some(phase)
-            && !self.model_in_flight
-            && !self
-                .blockers
-                .iter()
-                .any(|blocker| blocker.blocks(phase, dbnum))
     }
 
     pub fn reconcile_pending(
@@ -868,12 +878,27 @@ impl PhaseCoordinator {
     }
 
     pub fn lift_scoped_blockers(&mut self, epoch_id: u64, dbnum: u32) -> usize {
+        self.lift_matching_blockers(epoch_id, dbnum, |_| true)
+    }
+
+    /// 人工重试模型只能解除任务失败，保留扫描发现的缺文件、冲突和整阶段阻断。
+    pub(crate) fn lift_model_retry_blockers(&mut self, dbnum: u32) -> usize {
+        self.lift_matching_blockers(self.epoch_id, dbnum, |b| b.reason_ref.is_some())
+    }
+
+    fn lift_matching_blockers(
+        &mut self,
+        epoch_id: u64,
+        dbnum: u32,
+        matches: impl Fn(&PhaseBlocker) -> bool,
+    ) -> usize {
         if epoch_id == 0 || epoch_id != self.epoch_id {
             return 0;
         }
         let before = self.blockers.len();
-        self.blockers
-            .retain(|blocker| !(blocker.dbnum_scoped && blocker.dbnum == Some(dbnum)));
+        self.blockers.retain(|blocker| {
+            !(blocker.dbnum_scoped && blocker.dbnum == Some(dbnum) && matches(blocker))
+        });
         let lifted = before - self.blockers.len();
         if lifted > 0 {
             let current_is_blocked = self.recompute_barrier();
@@ -1622,6 +1647,23 @@ mod tests {
         coordinator.reconcile_pending(current, [(DataPhase::Design, false)]);
         assert_eq!(coordinator.snapshot().current_phase, Some("design"));
         assert!(coordinator.take_rescan_requested());
+    }
+
+    #[test]
+    fn model_retry_preserves_file_conflicts_other_failures_and_whole_phase_blocks() {
+        let mut coord = PhaseCoordinator::default();
+        let epoch = coord.begin_discovery();
+        let blocker = PhaseBlocker::new(DataPhase::Design, "failed");
+        coord.install_manifest(epoch, [], false, [
+            blocker.clone().scoped_to(8000).with_failure_record("retry"),
+            blocker.clone().scoped_to(7997).with_failure_record("other"),
+            PhaseBlocker::new(DataPhase::Design, "conflict").scoped_to(8000),
+            blocker.with_dbnum(8000).with_failure_record("whole"),
+        ]);
+        assert_eq!(coord.lift_model_retry_blockers(8000), 1);
+        assert_eq!(coord.blockers().len(), 3);
+        assert!(!coord.data_ready());
+        assert!(coord.blockers().iter().all(|b| b.reason_ref.as_deref() != Some("retry")));
     }
 
     #[test]

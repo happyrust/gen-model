@@ -2207,7 +2207,7 @@ fn wait_file_writable(path: &Path, timeout: Duration) {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn ps_quote(p: &Path) -> String {
+pub(crate) fn ps_quote(p: &Path) -> String {
     p.display().to_string().replace('\'', "''")
 }
 
@@ -2336,7 +2336,7 @@ pub(crate) fn encode_base64(data: &[u8]) -> String {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn run_powershell_encoded(cwd: &Path, script: &str) -> anyhow::Result<(i32, Vec<String>)> {
+pub(crate) fn run_powershell_encoded(cwd: &Path, script: &str) -> anyhow::Result<(i32, Vec<String>)> {
     let script = format!("$ProgressPreference = 'SilentlyContinue'\n{script}");
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = encode_base64(&utf16);

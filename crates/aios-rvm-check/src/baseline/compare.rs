@@ -204,7 +204,7 @@ async fn load_branch_tubes(
             .join(", ");
         let sql = format!(
             "SELECT type::string(in) AS leave, record::id(id)[1] AS slot, \
-                    aabb.d AS aabb, world_trans.d AS world_trans \
+                    aabb_d AS aabb, world_trans_d AS world_trans \
              FROM {froms};"
         );
         let mut response = db.query(sql).await.context("查询 tubi_relate 失败")?;
@@ -250,8 +250,8 @@ async fn load_gen_side(
             .join(", ");
         let sql = format!(
             "SELECT type::string(in) AS refno, \
-                    aabb.d AS aabb, \
-                    world_trans.d AS world_trans, \
+                    aabb_d AS aabb, \
+                    world_trans_d AS world_trans, \
                     array::len(out->geo_relate[WHERE visible = true] ?? []) AS visible_geos, \
                     array::len(out->geo_relate ?? []) AS total_geos \
              FROM {ids};"

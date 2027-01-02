@@ -1,0 +1,42 @@
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P ISC-SCAN-ALIVE
+VAR !p PROJECT CODE
+VAR !m MDB
+$P ISC-PROJECT $!p
+$P ISC-MDB $!m
+VAR !worlds COLLECT ALL WORL
+DO !w VALUES !worlds
+  !!CE = !w.dbref()
+  $P ISC-WORLD
+  Q REF
+  Q DBNUMBER
+  !write = !!CE.DBWRITE
+  $P ISC-WRITE $!write
+ENDDO
+VAR !sites COLLECT ALL SITE
+!size = !sites.SIZE()
+$P ISC-COUNT $!size
+DO !s VALUES !sites
+  !!CE = !s.dbref()
+  $P ISC-SITE
+  Q REF
+  Q NAME
+  Q DBNUMBER
+  !parent = !!CE.OWNER.REFNO.STRING()
+  $P ISC-OWNER $!parent
+  VAR !eq COLLECT ALL EQUI FOR CE
+  VAR !box COLLECT ALL BOX FOR CE
+  VAR !br COLLECT ALL BRAN FOR CE
+  VAR !cy COLLECT ALL CYLI FOR CE
+  VAR !fr COLLECT ALL FRMW FOR CE
+  VAR !zo COLLECT ALL ZONE FOR CE
+  !n = !eq.SIZE()
+  !b = !box.SIZE()
+  !r = !br.SIZE()
+  !c = !cy.SIZE()
+  !f = !fr.SIZE()
+  !z = !zo.SIZE()
+  $P ISC-TYPES $!n $!b $!r $!c $!f $!z
+ENDDO
+$P ISC-SCAN-DONE
+ALPHA LOG END

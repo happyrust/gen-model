@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourcePanel from '../ResourcePanel.vue';
 // 「设置」页（旧页面的 #view-config）：按服务分组（通用、数据库、后端、rs-server、前端），顶上一条吸顶的分组按钮。
 // 读、存、对照别的站点在 configStore；这里管要量页面的几样（旧的 syncCfgOffsets、spyConfigGroups、scrollToConfigGroup），
 // 登记给 configStore 用。表单的值不进状态（契约 C10）：读到设置时写进输入框，保存时从输入框读。
@@ -38,6 +39,7 @@ const IDS: Record<keyof ConfigForm, string> = {
   db_host: 'cfg-db-host', db_user: 'cfg-db-user', db_pass: 'cfg-db-pass', port_db: 'cfg-port-db', port_be: 'cfg-port-be',
   port_rs: 'cfg-port-rs',
   rs_plat_url: 'cfg-rs-plat-url', rs_plat_ukey: 'cfg-rs-plat-ukey', rs_puhua_ip: 'cfg-rs-puhua-ip',
+  rs_puhua_port: 'cfg-rs-puhua-port',
   rs_puhua_user: 'cfg-rs-puhua-user', rs_puhua_pass: 'cfg-rs-puhua-pass',
   rs_mysql_ip: 'cfg-rs-mysql-ip', rs_mysql_port: 'cfg-rs-mysql-port', rs_mysql_user: 'cfg-rs-mysql-user', rs_mysql_pass: 'cfg-rs-mysql-pass',
   port_fe: 'cfg-port-fe', loopback: 'cfg-loopback'
@@ -166,6 +168,7 @@ onBeforeUnmount(() => {
           <header class="cfg-group-head">
             <span class="svc-ico" aria-hidden="true"><svg class="ico"><use href="#i-gear" /></svg></span>
             <div class="cfg-group-ttl"><h3 id="cfg-grp-general-t">通用</h3><span class="cfg-group-sub">对整套服务都生效的网络与资源护栏</span></div>
+            <button v-if="cfg.canHotApply" id="btn-cfg-apply-general" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="general" :disabled="cfg.saving" @click="cfg.applyConfig('general')">应用本组</button>
           </header>
           <div class="form-grid">
             <label for="cfg-loopback">访问范围</label>
@@ -179,14 +182,19 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
+        <ResourcePanel :form="cfg.resourceState" :disabled="cfg.saving" @refresh="cfg.refreshResources()">
+          <button v-if="cfg.canHotApply" type="button" class="btn-sm ghost" :disabled="cfg.saving" @click="cfg.applyConfig('resources')">应用资源配置</button>
+        </ResourcePanel>
+        <p v-if="cfg.fill.seq && !cfg.resourceState.advice" class="form-note">当前代理或启动脚本未提供 Windows 资源配置。</p>
         <section id="cfg-grp-database" class="cfg-group" :class="{ flash: flashing === 'database' }" data-cfg-grp="database" aria-labelledby="cfg-grp-database-t">
           <header class="cfg-group-head">
             <span class="svc-ico" data-cfg-ico="database" aria-hidden="true"><SvcIcon name="database" /></span>
             <div class="cfg-group-ttl"><h3 id="cfg-grp-database-t">数据库</h3><span class="cfg-group-sub">SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它</span></div>
             <span id="cfg-state-database" class="cfg-group-state"><span v-if="cfg.groupStates.database" class="st-pill" :class="cfg.groupStates.database.cls"><AppIcon v-if="cfg.groupStates.database.icon" :name="cfg.groupStates.database.icon" />{{ cfg.groupStates.database.text }}</span></span>
+            <button v-if="cfg.canHotApply" id="btn-cfg-apply-database" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="database" :disabled="cfg.saving" @click="cfg.applyConfig('database')">应用本组</button>
           </header>
           <div class="form-grid">
-            <label for="cfg-db-host">数据库 IP</label><input id="cfg-db-host" type="text" placeholder="默认本机 IP">
+            <label for="cfg-db-host">数据库 IP</label><input id="cfg-db-host" @change="cfg.refreshResources()" type="text" placeholder="默认本机 IP">
             <label for="cfg-port-db">数据库端口</label><input id="cfg-port-db" type="number" min="1" max="65535" placeholder="如 8009">
             <label for="cfg-db-user">数据库用户名</label><input id="cfg-db-user" type="text" placeholder="如 root">
             <label for="cfg-db-pass">数据库密码</label><input id="cfg-db-pass" type="password" autocomplete="new-password" :placeholder="cfg.passPlaceholder">
@@ -198,6 +206,7 @@ onBeforeUnmount(() => {
             <span class="svc-ico" data-cfg-ico="backend" aria-hidden="true"><SvcIcon name="backend" /></span>
             <div class="cfg-group-ttl"><h3 id="cfg-grp-backend-t">后端</h3><span class="cfg-group-sub">gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml</span></div>
             <span id="cfg-state-backend" class="cfg-group-state"><span v-if="cfg.groupStates.backend" class="st-pill" :class="cfg.groupStates.backend.cls"><AppIcon v-if="cfg.groupStates.backend.icon" :name="cfg.groupStates.backend.icon" />{{ cfg.groupStates.backend.text }}</span></span>
+            <button v-if="cfg.canHotApply" id="btn-cfg-apply-backend" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="backend" :disabled="cfg.saving" @click="cfg.applyConfig('backend')">应用本组</button>
           </header>
           <div class="form-grid">
             <label for="cfg-port-be">后端端口</label><input id="cfg-port-be" type="number" min="1" max="65535" placeholder="如 8022">
@@ -230,19 +239,21 @@ onBeforeUnmount(() => {
         <section id="cfg-grp-rs_server" class="cfg-group" :class="{ flash: flashing === 'rs_server' }" data-cfg-grp="rs_server" aria-labelledby="cfg-grp-rs_server-t">
           <header class="cfg-group-head">
             <span class="svc-ico" data-cfg-ico="rs_server" aria-hidden="true"><SvcIcon name="rs_server" /></span>
-            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml</span></div>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）端口及布置平台 / MySQL 接口，会写进 work/rs-server/DbOption.toml</span></div>
             <span id="cfg-state-rs_server" class="cfg-group-state"><span v-if="cfg.groupStates.rs_server" class="st-pill" :class="cfg.groupStates.rs_server.cls"><AppIcon v-if="cfg.groupStates.rs_server.icon" :name="cfg.groupStates.rs_server.icon" />{{ cfg.groupStates.rs_server.text }}</span></span>
+            <button v-if="cfg.canHotApply" id="btn-cfg-apply-rs_server" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="rs_server" :disabled="cfg.saving" @click="cfg.applyConfig('rs_server')">应用本组</button>
           </header>
           <div class="form-grid">
             <label for="cfg-port-rs">rs-server 端口</label><input id="cfg-port-rs" type="number" min="1" max="65535" placeholder="如 9098">
           </div>
-          <div class="cfg-sub-title">普华接口与材料库</div>
+          <div class="cfg-sub-title">布置平台接口与材料库</div>
           <div class="form-grid">
-            <label for="cfg-rs-plat-url">普华平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
+            <label for="cfg-rs-plat-url">布置平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
             <label for="cfg-rs-plat-ukey">平台令牌 (plat_ukey)</label><input id="cfg-rs-plat-ukey" type="password" autocomplete="new-password" :placeholder="cfg.platUkeyPlaceholder">
-            <label for="cfg-rs-puhua-ip">普华材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="含端口，如 10.0.0.10:3306">
-            <label for="cfg-rs-puhua-user">普华材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
-            <label for="cfg-rs-puhua-pass">普华材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
+            <label for="cfg-rs-puhua-ip">布置平台材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="不带端口，如 10.0.0.10">
+            <label for="cfg-rs-puhua-port">布置平台材料库端口</label><input id="cfg-rs-puhua-port" type="number" min="1" max="65535" placeholder="如 3306">
+            <label for="cfg-rs-puhua-user">布置平台材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
+            <label for="cfg-rs-puhua-pass">布置平台材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
           </div>
           <div class="cfg-sub-title">MySQL 业务库（可选）</div>
           <div class="form-grid">
@@ -258,6 +269,7 @@ onBeforeUnmount(() => {
             <span class="svc-ico" data-cfg-ico="frontend" aria-hidden="true"><SvcIcon name="frontend" /></span>
             <div class="cfg-group-ttl"><h3 id="cfg-grp-frontend-t">前端</h3><span class="cfg-group-sub">plant3d-web 网页的监听端口</span></div>
             <span id="cfg-state-frontend" class="cfg-group-state"><span v-if="cfg.groupStates.frontend" class="st-pill" :class="cfg.groupStates.frontend.cls"><AppIcon v-if="cfg.groupStates.frontend.icon" :name="cfg.groupStates.frontend.icon" />{{ cfg.groupStates.frontend.text }}</span></span>
+            <button v-if="cfg.canHotApply" id="btn-cfg-apply-frontend" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="frontend" :disabled="cfg.saving" @click="cfg.applyConfig('frontend')">应用本组</button>
           </header>
           <div class="form-grid">
             <label for="cfg-port-fe">前端端口</label><input id="cfg-port-fe" type="number" min="1" max="65535" placeholder="如 3100">
@@ -265,12 +277,13 @@ onBeforeUnmount(() => {
         </section>
       </div>
       <div class="form-actions">
-        <button id="btn-save-redeploy" class="primary" :disabled="cfg.saving" @click="cfg.saveAndRedeploy()">保存并重新部署</button>
+        <button v-if="cfg.canHotApply" id="btn-save-apply" class="primary" :disabled="cfg.saving" @click="cfg.applyConfig('all')">保存并热更新</button>
+        <button id="btn-save-redeploy" :class="{ primary: !cfg.canHotApply }" :disabled="cfg.saving" @click="cfg.saveAndRedeploy()">保存并重新部署</button>
         <button @click="cfg.saveConfigOnly()">只保存</button>
         <button class="ghost" @click="cfg.loadConfig()">重新读取</button>
         <span id="cfg-msg" :class="cfg.msgCls" role="status">{{ cfg.msgText }}</span>
       </div>
-      <p class="form-note">各组设置一起保存。「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入全部设置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。</p>
+      <p class="form-note">「保存并热更新」或各组「应用本组」仅保存变更项并重启受影响且正在运行的服务，未受影响的服务保持运行不中断。「只保存」要求所有服务已经停止。「保存并重新部署」会全停后写入并重启全套；改了端口要确认防火墙和云安全组已经放行。</p>
     </div>
   </section>
 </template>

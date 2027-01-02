@@ -12,7 +12,7 @@ const d = computed(() => {
   const doc = collab.s.doctor;
   if (!doc) return null;
   const checks: Loose[] = doc.checks || [];
-  const bad = checks.filter((c) => c.status === 'fail' || c.status === 'warn');
+  const bad = checks.filter((c) => c.status !== 'ok');
   let okText = '全部 ' + checks.length + ' 项预检通过';
   if (doc.latency_ms != null && doc.latency_ms !== '') okText += '，耗时 ' + doc.latency_ms + ' ms';
   return {
@@ -20,7 +20,7 @@ const d = computed(() => {
     error: doc.error ? String(doc.error) : '',
     none: !checks.length,
     okText,
-    bad: bad.map((c) => ({ tone: c.status === 'fail' ? 'bad' : 'warn', status: String(c.status), text: (c.message || c.id) + (c.fix ? ' ' + c.fix : '') }))
+    bad: bad.map((c) => ({ tone: c.status === 'fail' ? 'bad' : 'warn', status: c.status === 'fail' ? '失败' : c.status === 'warn' ? '提醒' : '未知', text: (c.message || c.id || c.name || '未报告结果') + (c.fix ? ' ' + c.fix : '') }))
   };
 });
 </script>

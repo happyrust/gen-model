@@ -439,7 +439,7 @@ pub fn infer_portable_mode(rel: &str) -> PortableMacroMode {
     }
 }
 
-fn is_allowed_portable_placeholder(name: &str) -> bool {
+pub fn is_allowed_portable_placeholder(name: &str) -> bool {
     matches!(
         name,
         "LOG_PATH"
@@ -449,6 +449,12 @@ fn is_allowed_portable_placeholder(name: &str) -> bool {
             | "RUN_PREFIX_LOWER"
             | "RUN_PREFIX_STEM"
             | "SITE_ORIGIN"
+            | "SC_COPY"
+            | "SC_MEMBER"
+            | "SC_OWNER"
+            | "SC_PARENT"
+            | "SC_PROJECT"
+            | "SC_SOURCE"
             | "DB_TEAM"
             | "DB_NAME"
             | "DB_NO"

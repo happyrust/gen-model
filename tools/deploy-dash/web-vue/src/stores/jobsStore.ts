@@ -1,6 +1,7 @@
 // 任务：下任务、盯着任务做完（提示、自检结论、后端正忙时要不要强行停止、起好后打开 plant-ui）、任务记录、任务输出。
 // 接替旧分片 c3-actions.js 的 runJob，c2-status.js 的 seedDoctor / handleBusyStopJob / onJobFinished / startedPlantUiAct / reportDoctor，和 e-jobs.js。
 import { defineStore } from 'pinia';
+import type { Acceptance } from './dbMigrationStore';
 import { ref, shallowRef } from 'vue';
 import { fmtDateTime, fmtSpan, parseTs, safeUrl, sleep, srvNow } from '../domain/core.js';
 import {
@@ -112,9 +113,32 @@ export const useJobsStore = defineStore('jobs', () => {
    * 下一个任务（POST /v1/jobs）。成功返回代理的答复；没做成返回 null，原因用消息条说明。
    * 等答复的时候换了服务器或站点：返回 null，什么都不说。
    */
-  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean): Promise<ApiData | null> {
+  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean, current?: () => boolean): Promise<ApiData | null> {
     try {
-      const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) });
+      const body = JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' });
+      const options: ApiOptions = { method: 'POST', body };
+      if (kind === 'init' && confirmReq && fleet.agentInfo?.caps?.includes('jobs.model_pair') && !fleet.agentInfo.mock) {
+        const epoch = fleet.epoch;
+        const target = () => JSON.stringify([fleet.activeBase, fleet.curSite, status.lastStatus?.stack?.root, status.lastStatus?.project]);
+        const before = target();
+        const unchanged = () => epoch === fleet.epoch && target() === before && !status.ctx?.busy && (!current || current());
+        const pair = await api('/v1/rs-server/model-pair', { ...options, redirect: 'error' });
+        if (!unchanged()) return null;
+        if (!/^[a-zA-Z0-9]{12}$/.test(pair.code) || !/^[a-f0-9]{64}$/.test(pair.approval)) {
+          ui.toast('配对信息无效，请核对本站数据服务版本。', 'bad');
+          return null;
+        }
+        const ok = await ui.askConfirm({
+          title: '在本人普华网页确认配对',
+          body: '工程 ' + pair.project + ' · MDB ' + pair.mdb + '\n本次库号 ' + (args?.dbnums as number[]).join('、') +
+            '\n配对码 ' + pair.code + '（3 分钟内有效）\n请在本站普华网页的账号菜单输入上方配对码。仅确认自己发起的操作。',
+          okLabel: '已配对，提交本次生成'
+        });
+        if (!ok || !unchanged()) return null;
+        options.headers = { 'X-Plant-Pair': pair.approval };
+        options.redirect = 'error';
+      }
+      const res = await api('/v1/jobs', options);
       const id = jobIdOf(res);
       if (id != null) myJobs.add(String(id));
       return res;
@@ -270,8 +294,12 @@ export const useJobsStore = defineStore('jobs', () => {
       }
       return;
     }
-    if (j.state === 'done' && !j.exit_code) {
+    if (j.kind === 'db_migration' && j.state === 'done' && j.exit_code === 0) {
+      if (mine) ui.toast('数据已写入，请检查迁移表和孔洞接口', 'warn', { actionLabel: '去验收', onAction: () => showJob(j.id) });
+    } else if (j.state === 'done' && !j.exit_code) {
       if (mine) ui.toast(withPlantUiNote(msg || cjkSpace(`${label}完成`), plantUiNote), 'ok', startedPlantUiAct(j));
+    } else if (j.kind === 'db_migration' && j.state === 'done' && j.exit_code === 7) {
+      ui.toast(msg || '数据迁移部分完成', 'warn', { actionLabel: '看逐表结果', onAction: () => showJob(j.id) });
     } else if (j.kind === 'init' && j.state === 'done' && j.exit_code === 7) {
       ui.toast(msg || '一键初始化部分完成（已跳过异常库）', 'warn', {
         actionLabel: ui.curView === 'dbnums' ? '看输出' : '看进度与错误',
@@ -298,6 +326,12 @@ export const useJobsStore = defineStore('jobs', () => {
   const jobOut = shallowRef<JobOut>(NO_OUT);
   let outSeq = 0;
 
+  function updateMigration(id: number, check?: Acceptance) {
+    const out = jobOut.value;
+    if (out.job?.id === id) jobOut.value = { ...out, job: { ...out.job, migration_acceptance: check } };
+    if (jobs.value) jobs.value = jobs.value.map(r => r.job.id === id
+      ? { ...r, job: { ...r.job, migration_acceptance: check } } : r);
+  }
   async function loadJobs(): Promise<void> {
     await guarded(async () => {
       const res = await api('/v1/jobs');
@@ -365,7 +399,7 @@ export const useJobsStore = defineStore('jobs', () => {
         reasons: reasons.length ? '没收下的原因：' + reasons.join('；') : '',
         preview: r.preview ? JSON.stringify(r.preview, null, 2) : '',
         lines: lines.join('\n'),
-        none: lines.length || r.doctor || r.upgrade || r.preview ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
+        none: lines.length || r.doctor || r.upgrade || r.preview || job.migration || job.legacy_export ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
         err: ''
       };
     }, (e) => {
@@ -411,6 +445,9 @@ export const useJobsStore = defineStore('jobs', () => {
 
   /** 切换目标时：旧目标上下的任务不再跟，等着的 plant-ui 等待页写上原因 */
   function resetForTarget(): void {
+    ++outSeq;
+    jobs.value = selectedJobId.value = null;
+    jobOut.value = NO_OUT;
     myJobs.clear();
     dropPlantUiOpens(plantUiPending);
     jobWatchReady = false;
@@ -425,7 +462,7 @@ export const useJobsStore = defineStore('jobs', () => {
   return {
     myJobs, runJob, cancelJob, skipInitDbnum, waitJobDone,
     doctorFinding, plantUiPending, noteLastJob, startedPlantUiAct,
-    jobs, jobsErr, selectedJobId, jobOut, loadJobs, viewJobOut, showJob,
+    jobs, jobsErr, selectedJobId, jobOut, loadJobs, viewJobOut, showJob, updateMigration,
     resetForTarget, afterSwitch
   };
 });

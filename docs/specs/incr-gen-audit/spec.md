@@ -238,8 +238,8 @@
 
 ### §O 发现、队列与调度
 
-- R-O-1 | 文件事件 MUST 只当脏位：`mpsc::channel::<()>(1)` + `try_send`，满则丢；真正判定 MUST 走完整清单重扫（水位）。 | `increment_manager.rs:4997-5056,5114-5127,5213-5229` | 高
-- R-O-2 | `WatchSweepGate` MUST 攒脏位、`take_due` 未到期保留、`wait_until_due` 排到期唤醒；默认 poll 30s（`AIOS_WATCH_POLL_SECS`）、对账 300s（`AIOS_WATCH_RECONCILE_SECS`，0 关）、最小重扫间隔 5s（`AIOS_WATCH_MIN_SWEEP_GAP_SECS`）。 | `increment_manager.rs:3072-3091,3145-3181` | 高
+- R-O-1 | 文件事件 MUST 只提示变化，回调通过 `try_send` 唤醒，最多合并 64 个不同候选路径。逐文件核对水位，溢出、系统要求重扫或无法独立判断时 MUST 核对完整清单。 | `increment_manager/watch_helpers.rs`、`increment_manager.rs::async_watch` | 高
+- R-O-2 | `WatchSweepGate` MUST 保留未到期的变化并排到期唤醒。默认轮询 30 秒、周期对账 300 秒。自动模式只给可确认的本地目录挂原生通知，纯本地变化最小间隔 1 秒，混合、远端、溢出或显式开关沿用 5 秒。`AIOS_WATCH_MIN_SWEEP_GAP_SECS` 优先。 | `increment_manager/native_scope.rs`、`increment_manager/watch_helpers.rs` | 高
 - R-O-3 | 三条自动路径与手动候选扫描 MUST 共用 `is_candidate_db_file`（`should_exclude_file` 黑名单 ∧ `is_pdms_db_file_name` 白名单）。 | `increment_manager.rs:2751-2780,3883-3886,5046-5049` | 高
 - R-O-4 | 监听门顺序 MUST `watch_scope_admits` 先于 `debug_scope_admits`；SYS meta 两道门永放行；未配置时恒 `true`。 | `increment_manager.rs:2888-2966` | 高
 - R-O-5 | `init_watcher` MUST 只做首轮 `sweep_watch_dirs("init", ensure_archives=true)`；周期/事件/范围刷新复用 `sweep_dirs`；read-through MUST 跳过摄入重扫。`async_watch` MUST 用 `PollWatcher`，积压补偿不由 watcher 做（ADR-011 §2）。 | `increment_manager.rs:3670-3724,4976-4987,5125-5127`；`lib.rs:1278-1289` | 高

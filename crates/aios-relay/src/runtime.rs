@@ -14,6 +14,7 @@ use super::transport::ArchiveTransfer;
 
 #[derive(Clone)]
 pub(crate) struct RelayContext {
+    pub activation: String,
     pub config: Arc<RelayConfig>,
     pub paths: RelayPaths,
     pub project_roots: Vec<(String, PathBuf)>,
@@ -36,6 +37,7 @@ impl RelayContext {
         let clock: Arc<dyn Clock> = Arc::new(super::clock::SystemClock);
         let store = RelayStore::new(&paths.sqlite);
         Self {
+            activation: String::new(),
             config,
             paths,
             project_roots,

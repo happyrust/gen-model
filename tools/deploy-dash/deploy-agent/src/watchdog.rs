@@ -298,7 +298,7 @@ impl Book {
 }
 
 /// 一个站点的守护。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Watchdog {
     cfg: WatchdogConfig,
     enabled: bool,
@@ -312,6 +312,7 @@ pub struct Watchdog {
     recent: VecDeque<Record>,
     /// 要存盘的东西变了（开关、暂停、记录）。
     dirty: bool,
+    keep_paused: [bool; 4],
 }
 
 impl Watchdog {
@@ -324,6 +325,7 @@ impl Watchdog {
             pending: None,
             recent: VecDeque::new(),
             dirty: false,
+            keep_paused: [false; 4],
             cfg,
         }
     }
@@ -382,6 +384,14 @@ impl Watchdog {
     }
 
     /// 看一份样本，说这一轮要做什么。一轮最多一个 `Restart`，按起的顺序先起前面的。
+    pub fn protect_pauses(&mut self) {
+        self.keep_paused = std::array::from_fn(|i| self.books[i].paused.is_some());
+    }
+
+    pub fn retry_save(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn observe(&mut self, sample: &Sample, now: &Now) -> Vec<Action> {
         for v in &sample.services {
             if let Some(i) = v.svc.index().filter(|_| v.pid != 0) {
@@ -405,7 +415,7 @@ impl Watchdog {
                 b.seen = 0;
                 b.retry = false;
                 b.reminded = false;
-                if ok && b.paused.take().is_some() {
+                if ok && !self.keep_paused[i] && b.paused.take().is_some() {
                     b.starts.clear();
                     self.dirty = true;
                 }
@@ -555,6 +565,7 @@ impl Watchdog {
     /// 面板上点开关。关了再开把暂停都清掉（规范 Q5）。
     pub fn set_enabled(&mut self, on: bool) {
         if on && !self.enabled {
+            self.keep_paused = [false; 4];
             for b in &mut self.books {
                 b.paused = None;
                 b.starts.clear();
@@ -572,6 +583,7 @@ impl Watchdog {
     pub fn resume(&mut self, svc: SvcName) -> bool {
         let Some(i) = svc.index() else { return false };
         let b = &mut self.books[i];
+        self.keep_paused[i] = false;
         if b.paused.take().is_none() {
             return false;
         }
@@ -624,14 +636,15 @@ impl Watchdog {
     }
 }
 
-/// 读 `watchdog.json`。文件不在是 `Ok(None)`；读不了、内容不对是 `Err`（一句原因）：调用方写日志、照缺省起来。
+/// 读 `watchdog.json`。文件不在是 `Ok(None)`；读不了、内容不对是 `Err`（一句原因）：调用方保留原文件并暂停自动启动。
 pub fn load(path: &Path) -> Result<Option<Saved>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("读不了 {}：{e}", path.display())),
     };
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(|e| format!("{} 的内容不对：{e}", path.display()))
+    let saved: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{} 的内容不对：{e}", path.display()))?;
+    Ok(Some(saved))
 }
 
 /// 写 `watchdog.json`：先写同目录的临时文件，落盘后再换掉正式的那份。中途出事，正式的那份要么是旧的，要么是新的。

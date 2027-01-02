@@ -126,7 +126,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-EQ-U"
         ],
-        "why": "只动 DESC：元数据门的 metadata_only 一档，记 no_model，不上卷不级联（src/fast_model/window_root_plan.rs 的 change_metadata_tier；先例 attr/desc）。 被改的设备自己的模型行不该动（gen-model #76 前一半）；名字没变，没有 datacenter_delete。",
+        "why": "只动 DESC：元数据门的 metadata_only 一档，记 no_model，不上卷不级联（src/model/window_root_plan.rs 的 change_metadata_tier；先例 attr/desc）。 被改的设备自己的模型行不该动（gen-model #76 前一半）；名字没变，没有 datacenter_delete。",
         "note": "rebuild / remove / untouched 说的是第一条腿（apply）。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里。",
         "legs": {
           "apply": {
@@ -613,7 +613,7 @@
           ]
         },
         "corrections": [
-          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/fast_model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
+          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
         ]
       },
       {
@@ -764,7 +764,7 @@
           ]
         },
         "corrections": [
-          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/fast_model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
+          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
         ]
       },
       {
@@ -1215,7 +1215,7 @@
           ]
         },
         "corrections": [
-          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/fast_model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
+          "2026-11-12 订正：实跑那一轮这里把属主根登记成了「不重建」（roots_no_rebuild），理由是它的记录两端只有 CACHID 这个戳不同。后来读代码（src/model/window_root_plan.rs 的 metadata_only_change_seeds_no_root）：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，重算出来的结果与不重算逐字相同——戳是「引用者的图形被重建过」的唯一信号，级联关着时只有它能把引用者的根留在重建名单里（2026-09-17 的拍板）。所以这个根现在重建一次是设计如此，不是缺口；改登记为 roots_rebuild_optional，unit_count 相应地是 0 或 1。规划层离线核对的那个程序不带这一步，看不到根这一层；回放层跑出来是哪一种照实登记。"
         ]
       },
       {

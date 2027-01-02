@@ -33,7 +33,7 @@ DEFINE FUNCTION fn::get_world_pos($pe:record) {
     if $noun == 'EQUI' {
         return select value world_trans.d.translation from type::thing('cal_equi',record::id($pe))
     } else {
-        return select value ->inst_relate.world_trans.d.translation from $pe
+        return select value ->inst_relate.world_trans_d.translation from $pe
     }
 };
 
@@ -102,9 +102,19 @@ DEFINE FUNCTION fn::get_ipara($pe:record) {
 };
 
 
+// A material batch may include members from any database. Reject the
+// whole query while the shared reference or a library awaits verification.
+DEFINE FUNCTION fn::require_room_reference() {
+    IF array::len((SELECT VALUE id FROM room_refresh_debt LIMIT 1)) > 0 {
+        THROW 'room_reference_pending';
+    };
+    RETURN true;
+};
+
 // 获取room
 remove function fn::get_room_number;
 DEFINE FUNCTION fn::get_room_number($pe:record) {
+    fn::require_room_reference();
     return fn::room_num_of($pe);
 };
 

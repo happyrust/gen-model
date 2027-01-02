@@ -559,6 +559,8 @@ pub struct BranViolationJson {
 
 #[derive(Debug, Serialize)]
 pub struct BranRuleResultJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -1954,9 +1956,22 @@ fn finalize_result(
 ) -> BranRuleResultJson {
     violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
     let violation_total = violations.len();
-    let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-    violations.truncate(MAX_VIOLATIONS_PER_RULE);
+    let truncated = false;
+    let mut coverage = crate::coverage::Coverage::checked("pair", checked_pairs);
+    // Only per-rule evaluation gaps count here. Scope and configuration notices are independent.
+    let reason = match rule.kind {
+        BranRuleKind::AdjacentBendStraightRun => "missing_diameter_or_table",
+        BranRuleKind::DoubleBendSupportPrinciple => "missing_support",
+        BranRuleKind::BendSupportByTemperature => "missing_temperature_or_table",
+        _ => "missing_rule_input",
+    };
+    coverage.miss(reason, warnings.len());
+    let mut assessment = crate::coverage::Assessment::new(coverage, rule.requirement, violation_total, violations.len());
+    for v in &violations {
+        *assessment.severity_counts.entry(v.severity.unwrap_or("error").into()).or_default() += 1;
+    }
     BranRuleResultJson {
+        assessment,
         id: rule.id,
         issue: rule.issue,
         discipline: rule.discipline,
@@ -1982,6 +1997,8 @@ pub struct BranRunAllViolationJson {
 /// 全项目汇总里的一条规则。
 #[derive(Debug, Serialize)]
 pub struct BranRunAllRuleJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -1994,6 +2011,21 @@ pub struct BranRunAllRuleJson {
     pub violation_total: usize,
     pub violations: Vec<BranRunAllViolationJson>,
     pub truncated: bool,
+}
+
+fn add_branch_gaps(rows: &mut [BranRunAllRuleJson], total: usize, failed: usize, missing_db: usize) {
+    for row in rows {
+        let coverage = &mut row.assessment.coverage;
+        let previous = coverage.reasons.remove("branch_read_failed").unwrap_or_default()
+            + coverage.reasons.remove("missing_db").unwrap_or_default();
+        coverage.unchecked = coverage.unchecked.saturating_sub(previous) + failed + missing_db;
+        coverage.reason("branch_read_failed", failed);
+        coverage.reason("missing_db", missing_db);
+        coverage.applicable = coverage.checked + coverage.unchecked;
+        coverage.not_applicable = total.saturating_sub(coverage.applicable);
+        row.assessment.retained_count = row.violations.len();
+        row.assessment.refresh(row.violation_total);
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool { *v == 0 }
@@ -2029,10 +2061,29 @@ pub fn aggregate_run_all(
     failures: Vec<String>,
     elapsed_ms: u128,
 ) -> BranRunAllResponse {
+    aggregate_run_all_limited(
+        per_branch,
+        ids,
+        brans_total,
+        failures,
+        elapsed_ms,
+        MAX_VIOLATIONS_PER_RULE,
+    )
+}
+
+pub(crate) fn aggregate_run_all_limited(
+    per_branch: Vec<BranRuleCheckResponse>,
+    ids: Option<&[String]>,
+    brans_total: usize,
+    failures: Vec<String>,
+    elapsed_ms: u128,
+    limit: usize,
+) -> BranRunAllResponse {
     let (rules, unknown) = select_bran_rules(ids);
     let mut results: Vec<BranRunAllRuleJson> = rules
         .iter()
         .map(|rule| BranRunAllRuleJson {
+            assessment: crate::coverage::Assessment::new(crate::coverage::Coverage::checked("bran", 0), rule.requirement, 0, 0),
             id: rule.id,
             issue: rule.issue,
             discipline: rule.discipline,
@@ -2056,6 +2107,19 @@ pub fn aggregate_run_all(
             let Some(slot) = results.iter_mut().find(|slot| slot.id == result.id) else {
                 continue;
             };
+            let coverage = &mut slot.assessment.coverage;
+            if result.assessment.coverage.incomplete() {
+                coverage.unchecked += 1;
+                for (code, count) in result.assessment.coverage.reasons { coverage.reason(&code, count); }
+                for warning in result.warnings {
+                    *warning_counts.entry(format!("{} {} {}", result.id, response.branch_refno, warning)).or_default() += 1;
+                }
+            } else if result.checked_pairs > 0 {
+                coverage.checked += 1;
+            }
+            for (severity, count) in result.assessment.severity_counts {
+                *slot.assessment.severity_counts.entry(severity).or_default() += count;
+            }
             slot.unit = result.unit;
             slot.brans_checked += 1;
             slot.checked_pairs += result.checked_pairs;
@@ -2085,12 +2149,13 @@ pub fn aggregate_run_all(
                 .then_with(|| a.violation.measured_mm.total_cmp(&b.violation.measured_mm))
                 .then_with(|| a.branch_refno.cmp(&b.branch_refno))
         });
-        if slot.violations.len() > MAX_VIOLATIONS_PER_RULE {
+        if slot.violations.len() > limit {
             slot.truncated = true;
-            slot.violations.truncate(MAX_VIOLATIONS_PER_RULE);
+            slot.violations.truncate(limit);
         }
     }
     let brans_failed = failures.len();
+    add_branch_gaps(&mut results, brans_total, brans_failed, 0);
     let mut warnings: Vec<String> = unknown
         .into_iter()
         .map(|id| format!("未知 BRAN 规则 id: {id}"))
@@ -2151,8 +2216,18 @@ pub fn evaluate_chain_in_scope(
     config: &BranRuleConfig,
     scope: BranScope,
 ) -> BranRuleCheckResponse {
+    evaluate_chain_in_scope_limited(chain, ids, config, scope, MAX_VIOLATIONS_PER_RULE)
+}
+
+pub(crate) fn evaluate_chain_in_scope_limited(
+    chain: &BranchChain,
+    ids: Option<&[String]>,
+    config: &BranRuleConfig,
+    scope: BranScope,
+    limit: usize,
+) -> BranRuleCheckResponse {
     if ids.is_some_and(|ids| !ids.is_empty()) && !scope.respect_scope {
-        return evaluate_chain(chain, ids, config);
+        return evaluate_chain_limited(chain, ids, config, limit);
     }
     let (selected, unknown) = select_bran_rules(ids);
     let (applicable, skipped): (Vec<&BranRuleSpec>, Vec<&BranRuleSpec>) = selected
@@ -2173,7 +2248,7 @@ pub fn evaluate_chain_in_scope(
         }
     } else {
         let applicable_ids: Vec<String> = applicable.iter().map(|rule| rule.id.to_string()).collect();
-        let mut res = evaluate_chain(chain, Some(&applicable_ids), config);
+        let mut res = evaluate_chain_limited(chain, Some(&applicable_ids), config, limit);
         for id in unknown {
             res.warnings.push(format!("未知 BRAN 规则 id: {id}"));
         }
@@ -2191,13 +2266,22 @@ pub fn evaluate_chain_in_scope(
 
 /// 在一条已建好的 [`BranchChain`] 上运行指定（或全部内置）BRAN 拓扑规则。
 pub fn evaluate_chain(chain: &BranchChain, ids: Option<&[String]>, config: &BranRuleConfig) -> BranRuleCheckResponse {
+    evaluate_chain_limited(chain, ids, config, MAX_VIOLATIONS_PER_RULE)
+}
+
+pub(crate) fn evaluate_chain_limited(
+    chain: &BranchChain,
+    ids: Option<&[String]>,
+    config: &BranRuleConfig,
+    limit: usize,
+) -> BranRuleCheckResponse {
     let (rules, unknown) = select_bran_rules(ids);
     let mut warnings = chain.warnings.clone();
     for id in unknown {
         warnings.push(format!("未知 BRAN 规则 id: {id}"));
     }
 
-    let results: Vec<BranRuleResultJson> = rules
+    let mut results: Vec<BranRuleResultJson> = rules
         .iter()
         .map(|rule| match rule.kind {
             BranRuleKind::AdjacentBendStraightRun => {
@@ -2264,6 +2348,11 @@ pub fn evaluate_chain(chain: &BranchChain, ids: Option<&[String]>, config: &Bran
         })
         .collect();
 
+    for row in &mut results {
+        row.truncated = row.violation_total > limit;
+        row.violations.truncate(limit);
+        row.assessment.retained_count = row.violations.len();
+    }
     BranRuleCheckResponse {
         branch_refno: chain.branch_refno.to_pdms_str(),
         flow_direction: chain.flow_direction.clone(),
@@ -2303,6 +2392,14 @@ pub async fn run_bran_batch(req: BranBatchRequest<'_>) -> anyhow::Result<Option<
 pub async fn run_bran_batch_with_host(
     host: &dyn crate::host::RuleCheckHost,
     req: BranBatchRequest<'_>,
+) -> anyhow::Result<Option<BranRunAllResponse>> {
+    run_bran_batch_with_host_limited(host, req, MAX_VIOLATIONS_PER_RULE).await
+}
+
+pub(crate) async fn run_bran_batch_with_host_limited(
+    host: &dyn crate::host::RuleCheckHost,
+    req: BranBatchRequest<'_>,
+    limit: usize,
 ) -> anyhow::Result<Option<BranRunAllResponse>> {
     let started = Instant::now();
     let BranBatchRequest {
@@ -2419,7 +2516,7 @@ pub async fn run_bran_batch_with_host(
                     }
                 };
                 done.push(match attrs_clone.as_deref() {
-                    Some(attrs) => evaluate_chain_in_scope(
+                    Some(attrs) => evaluate_chain_in_scope_limited(
                         &chain,
                         ids_clone.as_deref(),
                         &config,
@@ -2432,8 +2529,9 @@ pub async fn run_bran_batch_with_host(
                             ),
                             respect_scope,
                         },
+                        limit,
                     ),
-                    None => evaluate_chain(&chain, ids_clone.as_deref(), &config),
+                    None => evaluate_chain_limited(&chain, ids_clone.as_deref(), &config, limit),
                 });
             }
             anyhow::Ok((done, skipped, missing_db, failed))
@@ -2466,16 +2564,23 @@ pub async fn run_bran_batch_with_host(
     }
 
     let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
-    let mut aggregated = aggregate_run_all(
+    let mut aggregated = aggregate_run_all_limited(
         per_branch,
         ids.as_deref(),
         brans_total,
         failures,
         started.elapsed().as_millis(),
+        limit,
     );
     aggregated.brans_failed = branch_failed_count + group_failed_brans;
     aggregated.brans_skipped = brans_skipped;
     aggregated.brans_missing_db = brans_missing_db;
+    add_branch_gaps(
+        &mut aggregated.results,
+        brans_total,
+        aggregated.brans_failed,
+        brans_missing_db,
+    );
     if include_skip_warnings {
         if brans_missing_db > 0 {
             aggregated.warnings.insert(
@@ -3351,6 +3456,7 @@ mod tests {
         let all = aggregate_run_all(per_branch, Some(&ids), 505, Vec::new(), 12);
         let hyd = &all.results[0];
         assert_eq!(hyd.violation_total, 505);
+        assert_eq!(hyd.assessment.severity_counts["error"], 505);
         assert!(hyd.truncated);
         assert_eq!(hyd.violations.len(), MAX_VIOLATIONS_PER_RULE);
         assert_eq!(hyd.violations[0].branch_refno, worst_branch, "靠后 BRAN 上的最严重违规必须排在截断列表首位，不能被前面的轻微违规挤掉");
@@ -3474,5 +3580,39 @@ mod tests {
         let r_1w = &evaluate_chain(&one_weld, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_1w.violation_total, 1, "65 mm - 60 mm = 5 mm from 1st WELD must fail");
         assert!((r_1w.violations[0].measured_mm - 5.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn missing_and_failed_branches_do_not_count_as_checked() {
+        let ids = ["hyd-007".to_owned()];
+        let chain = build_chain(vec![
+            member("1_1", 0, "ELBO", [0., 0., 0.], [100., 0., 0.], Some(114.3)),
+            member("1_1~1_2", 1, "TUBI", [100., 0., 0.], [1500., 0., 0.], Some(114.3)),
+            member("1_2", 2, "ELBO", [1500., 0., 0.], [1500., 100., 0.], Some(114.3)),
+        ]);
+        let rows = (0..10)
+            .map(|_| evaluate_chain(&chain, Some(&ids), &BranRuleConfig::default()))
+            .collect();
+        let mut batch = aggregate_run_all(rows, Some(&ids), 12, vec!["bad".into()], 1);
+        add_branch_gaps(&mut batch.results, 12, 1, 1);
+        let row = &batch.results[0].assessment;
+        assert_eq!(
+            (row.coverage.checked, row.coverage.applicable, row.coverage.unchecked),
+            (10, 12, 2)
+        );
+        assert_eq!(row.verdict, crate::coverage::Verdict::Partial);
+    }
+
+    #[test]
+    fn missing_diameter_survives_aggregation() {
+        let ids = ["hyd-007".to_string()];
+        let chain = build_chain(vec![
+            member("1_1", 0, "ELBO", [0., 0., 0.], [100., 0., 0.], None),
+            member("1_1~1_2", 1, "TUBI", [100., 0., 0.], [350., 0., 0.], None),
+            member("1_2", 2, "ELBO", [350., 0., 0.], [350., 100., 0.], None),
+        ]);
+        let row = evaluate_chain(&chain, Some(&ids), &BranRuleConfig::default());
+        let batch = aggregate_run_all(vec![row], Some(&ids), 1, vec![], 1);
+        assert!(batch.warnings.iter().any(|w| w.contains("外径")));
     }
 }

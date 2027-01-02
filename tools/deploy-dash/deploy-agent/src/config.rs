@@ -315,6 +315,10 @@ impl AgentConfig {
 
     /// 读 `<根>\run\gui\agent.toml`（没有就写一份带注释的缺省文件）。`listen` 由命令行给时以命令行为准。
     pub fn load(root: impl Into<PathBuf>, listen_override: Option<SocketAddr>) -> anyhow::Result<Self> {
+        Self::load_mode(root, listen_override, true)
+    }
+
+    pub fn load_mode(root: impl Into<PathBuf>, listen_override: Option<SocketAddr>, create: bool) -> anyhow::Result<Self> {
         let mut cfg = Self::new(root);
         let path = cfg.toml_path();
         match std::fs::read_to_string(&path) {
@@ -359,6 +363,7 @@ impl AgentConfig {
                     cfg.auth.password = p;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;

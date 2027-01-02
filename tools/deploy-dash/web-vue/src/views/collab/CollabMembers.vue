@@ -1,10 +1,8 @@
 <script setup lang="ts">
-// 向导第 1 步：选成员，右栏选中继和组标识（旧的 collabMembersHtml）。
-// 成员表只在外壳画出来时拼一次（勾选框之后由人点）；已勾徽标和页脚只在 collabStore 修补这一栏时换成现在的值。
-// 页脚里的 Broker 主机在右栏自动选上第一台中继之前就取好了，所以新建时先写「未选」，和旧页面一样。
+// 向导第 1 步，选择同一工程的站点和中继。初始选中值和摘要取自同一份草稿。
 import { computed } from 'vue';
 import { vCheckedAttr } from '../../components/common/checkedAttr';
-import { collabIntendGroupId, collabMemberBlock, collabMemberKey, collabServerNameOf } from '../../domain/collabPlan.js';
+import { collabBrokerChoices, collabIntendGroupId, collabMemberBlock, collabMemberKey, collabServerNameOf } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import CollabBrokerCard from './CollabBrokerCard.vue';
 import CollabPill from './CollabPill.vue';
@@ -21,13 +19,11 @@ const backendPill = (backend: string): { tone: string; text: string } => {
   if (backend === 'unsupported') return { tone: 'dis', text: '后端不支持' };
   return { tone: 'warn', text: '没读到' };
 };
-// 页脚和徽标的内容（旧实现画外壳和 collabPatchMembersMeta 里是同一种算法）
-const meta = (): { picked: number; bName: string } => ({
-  picked: ((s.draft && s.draft.members) || []).filter((m: Loose) => m.picked).length,
-  bName: collabServerNameOf(s.fleet, s.draft && s.draft.brokerOrigin) || '未选'
-});
+if (!s.draft.brokerOrigin) {
+  const first = collabBrokerChoices(s.fleet).find(c => c.selectable);
+  if (first) s.draft.brokerOrigin = first.server.origin;
+}
 
-// ---- 画出来那一刻的样子（要在右栏的中继卡片自动选中继之前取） ----
 const gid: string = collabIntendGroupId(s.draft);
 const rows = ((s.draft && s.draft.members) || []).map((m: Loose) => {
   const block = m.locked ? '' : collabMemberBlock(m, gid);
@@ -42,12 +38,12 @@ const rows = ((s.draft && s.draft.members) || []).map((m: Loose) => {
     pill: backendPill(m.backend)
   };
 });
-const meta0 = meta();
-const seq0 = s.membersMetaSeq;
-
 const live = computed(() => {
   void collab.paint;
-  return s.membersMetaSeq !== seq0 ? meta() : meta0;
+  return {
+    picked: s.draft.members.filter((m: Loose) => m.picked).length,
+    bName: collabServerNameOf(s.fleet, s.draft.brokerOrigin) || '未选'
+  };
 });
 </script>
 
@@ -57,8 +53,8 @@ const live = computed(() => {
     <div class="ct-main">
       <div class="collab-stack">
         <section class="ct-card">
-          <div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span data-collab-picked-badge><CollabPill :tone="live.picked >= 2 ? 'ok' : 'warn'" :text="'已勾 ' + live.picked + ' 个成员'" /></span></div>
-          <div class="table-scroll">
+          <div class="ct-card-head"><h3 class="ct-card-title">选成员</h3><span data-collab-picked-badge role="status"><CollabPill :tone="live.picked >= 2 ? 'ok' : 'warn'" :text="'已勾 ' + live.picked + ' 个成员'" /></span></div>
+          <div class="table-scroll ct-picker">
             <table class="data-table">
               <thead><tr><th class="col-check"></th><th>服务器</th><th>站点</th><th>后端状态</th><th>协同能力说明</th></tr></thead>
               <tbody>
@@ -66,7 +62,7 @@ const live = computed(() => {
               </tbody>
             </table>
           </div>
-          <p class="card-note ct-foot-note" data-collab-picked-foot>✓ 已勾选成员的后端版本一致 · Broker 主机：<b>{{ live.bName }}</b> · 下一步配置各站分库号与地址</p>
+          <p class="card-note ct-foot-note" data-collab-picked-foot>中继主机 <b>{{ live.bName }}</b> · {{ live.picked < 2 ? '至少选择 2 个可用站点' : '下一步配置各站分库号与地址' }}</p>
         </section>
       </div>
       <div class="ct-side">

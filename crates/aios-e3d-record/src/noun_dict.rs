@@ -330,7 +330,6 @@ pub fn default_noun_classifier() -> &'static NounClassifier {
 }
 
 /// gen-model 全部几何路由/覆盖名单的并集（近似「顶层任一路径能处理」的 noun 集）。
-/// 缺口清单与运行期覆盖观测（`fast_model::coverage_audit`）共用本函数，避免两处口径漂移。
 pub fn routing_coverage_nouns() -> &'static BTreeSet<String> {
     static COVERAGE: OnceLock<BTreeSet<String>> = OnceLock::new();
     COVERAGE.get_or_init(|| {

@@ -75,7 +75,7 @@ impl RvmTaskSink for TaskRegistry {
 
 impl RvmCheckHost for GenModelRvmCheckHost {
     fn tessellate_libgm_param(&self, param: &PdmsGeoParam) -> anyhow::Result<Option<PlantMesh>> {
-        crate::fast_model::manifold_tessellate::tessellate_libgm_param(param)
+        aios_mesh_tessellate::manifold_tessellate::tessellate_libgm_param(param)
     }
 
     fn default_e3d_version(&self) -> &'static str { crate::e3d_direct::direct_store::DEFAULT_E3D_VERSION }

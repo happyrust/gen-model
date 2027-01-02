@@ -392,7 +392,6 @@ def test_dbnum_and_maintenance_endpoints(stub):
     client.data_delete_dbnum(8000, project="AMS")
     client.data_prune_above_preview(8000, 24, project="AMS")
     client.rooms_rebuild()
-    client.storage_version_upgrade([7997, 8000], project="AMS", mdb="/ALL")
 
     assert [(r["method"], r["path"], r["body"]) for r in handler.requests] == [
         (
@@ -414,11 +413,6 @@ def test_dbnum_and_maintenance_endpoints(stub):
         ),
         ("GET", "/api/v1/dbnums/8000/data/above/24?project=AMS", None),
         ("POST", "/api/v1/rooms/rebuild", {}),
-        (
-            "POST",
-            "/api/v1/storage-version/upgrade",
-            {"project": "AMS", "mdb": "/ALL", "dbnums": [7997, 8000]},
-        ),
     ]
 
 

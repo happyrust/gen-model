@@ -22,6 +22,7 @@ mod config;
 pub mod element;
 #[path = "macro.rs"]
 mod export_macro;
+pub use export_macro::{export_batch_body, export_done_for, parse_reported_ref};
 pub mod report;
 pub mod store;
 pub mod volume;
@@ -43,7 +44,7 @@ const STAGE_COMPARE: &str = "compare";
 
 static PIPELINE: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn pipeline_lock() -> std::sync::MutexGuard<'static, ()> {
+pub fn pipeline_lock() -> std::sync::MutexGuard<'static, ()> {
     PIPELINE
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -1302,7 +1303,7 @@ pub(crate) fn write_compare_report(
     Ok(())
 }
 
-pub(crate) fn driver_for(spec: &RunSpec) -> E3dDriver {
+pub fn driver_for(spec: &RunSpec) -> E3dDriver {
     driver_with_grace(spec, crate::e3d_query::done_grace_from_env())
 }
 

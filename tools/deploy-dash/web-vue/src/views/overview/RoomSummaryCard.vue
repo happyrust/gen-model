@@ -1,13 +1,19 @@
 <script setup lang="ts">
 // 概览页的「房间模型」卡片（旧的 renderRoom）：状态词、一句结论、进行中的阶段、没通过的原因、0 间房时的说明、
 // 最近一次重新初始化的回执，和「重新初始化房间模型…」按钮。要显示的几行由 domain 的 roomView() 算，和桌面版是同一套判断。
-import { computed } from 'vue';
+import { computed, onMounted } from 'vue';
 import { activeJob, roomView } from '../../domain/status.js';
+import { useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const ui = useUiStore();
 const status = useStatusStore();
+// 计算复核的角标：复核开着、有问题时才出，点一下到房间页的复核区
+const audit = useRoomAuditStore();
+onMounted(() => {
+  if (ui.curView === 'overview') void audit.load();
+});
 
 const v = computed(() => {
   const st = status.ctx ? status.lastStatus : null;
@@ -43,6 +49,7 @@ const v = computed(() => {
       <div class="card-head-left">
         <h2 class="card-title">房间模型</h2>
         <button id="room-counts" type="button" class="link-btn" data-tip="看房间清单" @click="ui.switchView('rooms')">{{ v.counts }}</button>
+        <button v-if="audit.badge" id="room-audit-badge" type="button" class="st-pill bad" :data-tip="audit.badge.tip" @click="audit.focus()">{{ audit.badge.text }}</button>
       </div>
       <div class="card-tools">
         <button id="btn-room-rebuild" class="btn-sm" :aria-disabled="v.off ? 'true' : undefined" :data-tip="v.offTip || undefined" @click="status.confirmRebuildRooms()">重新初始化房间模型…</button>

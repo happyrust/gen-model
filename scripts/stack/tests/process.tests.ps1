@@ -37,8 +37,8 @@ function Add-FakeProc([int]$Id, [int]$Parent, [string]$Path, [double]$At, [int[]
 # ── 换掉入口里碰系统的函数（只在这个文件的作用域里有效）──
 function Get-CimInstance {
     [CmdletBinding()]
-    param([Parameter(Position = 0)][string]$ClassName, [string]$Filter = '')
-    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreeVirtualMemory = 64 * 1024 * 1024 } }
+    param([Parameter(Position = 0)][string]$ClassName, [string]$Filter = '', [string[]]$Property)
+    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreeVirtualMemory = 64 * 1024 * 1024; LastBootUpTime = $script:FakeT0 } }
     if ($Filter -match '^ProcessId=(\d+)$') { $want = [int]$Matches[1]; if ($script:FakeProcs.ContainsKey($want)) { return $script:FakeProcs[$want] }; return $null }
     if ($Filter -match '^ParentProcessId=(\d+)$') { $want = [int]$Matches[1]; return @($script:FakeProcs.Values | Where-Object { $_.ParentProcessId -eq $want }) }
     if ($Filter -match "^Name='(.+)'$") { $want = $Matches[1]; return @($script:FakeProcs.Values | Where-Object { $_.Name -ieq $want }) }

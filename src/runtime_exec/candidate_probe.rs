@@ -15,6 +15,38 @@ use crate::e3d_direct::project_paths::path_key;
 
 pub(crate) const MAX_CACHE_ENTRIES: usize = 8192;
 
+/// 冷读仍能并行，热缓存命中不再每份文件都唤醒一条 blocking 线程。
+/// 每组在共享远端 I/O 闸内顺序探测，按输入顺序拼回，保留文件与结果的对应关系。
+pub(crate) async fn probe_in_batches<T: Send + 'static, R: Send + 'static>(
+    entries: Vec<T>,
+    probe: fn(T) -> R,
+) -> Vec<R> {
+    try_probe_in_batches(entries, probe)
+        .await
+        .expect("候选文件探测线程异常退出")
+}
+
+/// 一个探测线程异常就放弃本轮，避免把缺少部分库的结果当作完整清单。
+pub(crate) async fn try_probe_in_batches<T: Send + 'static, R: Send + 'static>(
+    entries: Vec<T>,
+    probe: fn(T) -> R,
+) -> anyhow::Result<Vec<R>> {
+    use futures::{StreamExt, TryStreamExt};
+
+    const IN_FLIGHT: usize = 8;
+    let batch = entries.len().div_ceil(IN_FLIGHT).clamp(1, 64);
+    futures::stream::iter(entries)
+        .chunks(batch)
+        .map(move |group| {
+            crate::e3d_direct::primitives::try_remote_io(move || {
+                group.into_iter().map(probe).collect::<Vec<_>>()
+            })
+        })
+        .buffered(IN_FLIGHT)
+        .try_concat()
+        .await
+}
+
 type Stamp = (u64, Option<SystemTime>);
 
 static HEADER_CACHE: LazyLock<DashMap<String, (u64, Option<SystemTime>, Option<DbBasicInfo>)>> =
@@ -325,6 +357,28 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn batching_preserves_order_and_per_file_errors_across_pages() {
+        fn probe(i: u32) -> Result<u32, u32> {
+            if i % 17 == 0 { Err(i) } else { Ok(i) }
+        }
+        for n in [0, 1, 7, 9, 64, 513, 1025] {
+            let input: Vec<_> = (0..n).collect();
+            let expected: Vec<_> = input.iter().copied().map(probe).collect();
+            assert_eq!(probe_in_batches(input, probe).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_group_does_not_publish_a_partial_scan() {
+        let result = try_probe_in_batches((0..1025).collect(), |i| {
+            assert_ne!(i, 521, "injected file probe panic");
+            i
+        })
+        .await;
+        assert!(result.is_err());
+    }
 
     fn write_synth_db(
         path: &Path,

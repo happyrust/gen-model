@@ -1,0 +1,47 @@
+{
+  "name": "ams8000-merged-rebuild-failure",
+  "_doc": "727 移动 24776，整库合并时让未移动的 23257 生成失败。水位和旧指纹均须保留。清掉故障后不再保存，启动复核须按生成器变化整库恢复。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_MODEL_REBUILD_ON_GENERATOR_CHANGE": "1",
+    "AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH": "8000/727:15000",
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 725,
+    "expect_model_generator": "initial",
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "steps": [
+    {
+      "to": 727,
+      "timeout_secs": 480,
+      "fail_roots": ["24384/23257"],
+      "seed": ["UPDATE dbnum_watermark:8000 SET model_generator = 'replay-old';"],
+      "merge_rebuild": "model_first",
+      "pause_at_finish": true,
+      "expect_intent": "apply_window",
+      "expect_failed_roots": ["24384/23257"],
+      "expect_model_generator": "replay-old",
+      "expect_model_sesno_stay": 725,
+      "unit_kinds": { "24384/24776": "regen", "24384/23257": "regen" },
+      "task_state": "partial"
+    },
+    {
+      "to": 727,
+      "timeout_secs": 480,
+      "hold_primary": true,
+      "clear_fail_injection": true,
+      "expect_startup_model_base": 0,
+      "expect_in_sync": { "8000": 727 },
+      "expect_model_generator": "initial",
+      "records_equal_to_step": 725,
+      "records_translation": { "24384/24776": [0, 0, 500], "24384/23257": [0, 0, 0] }
+    }
+  ]
+}

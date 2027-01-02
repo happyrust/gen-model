@@ -94,6 +94,49 @@ def budget_of(*samples):
     return {"case": "t", "samples": list(samples)}
 
 
+class QueueWaitTests(unittest.TestCase):
+    def test_one_sample_per_task_with_clipping_and_missing_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "logs").mkdir()
+            def task(name, start):
+                return {"task_id": name, "kind": "data_batch", "state": "succeeded",
+                        "dbnum": 8000, "start_sesno": start, "end_sesno": 12,
+                        "created_at": "1970-01-01T00:00:00.100+00:00",
+                        "started_at": "1970-01-01T00:00:03.300+00:00"}
+            history = run / "logs/task-history-test.jsonl"
+            history.write_text("".join(json.dumps(task(name, start)) + "\n"
+                                       for name, start in [("a", 10), ("b", 1)]), encoding="utf-8")
+            existing = MODULE.collect_queue_samples(run, None)
+            self.assertEqual([r["metric"] for r in existing], ["task_queue_ms"])
+            def snapshot(t, reason, rtt=0):
+                return json.dumps({"time": t, "rtt_ms": rtt, "rows": [
+                    {"id": "a", "state": "queued", "reason": reason, "ms": t},
+                    {"id": "b", "state": "queued", "reason": "room_resident"}]}) + "\n"
+            (run / "queue-samples.jsonl").write_text(
+                snapshot(0, "phase") + snapshot(300, "running_batch")
+                + snapshot(600, "running_batch") + snapshot(800, "running_batch")
+                + snapshot(2100, "queued") + snapshot(2400, "queued", 1200)
+                + snapshot(3000, "queued") + snapshot(3600, "queued"), encoding="utf-8")
+            samples = MODULE.collect_queue_samples(run, {8000})
+            stats = MODULE.summarize(samples)
+            self.assertEqual(stats["task_wait_running_batch_ms"]["n"], 1)
+            self.assertEqual(stats["task_wait_running_batch_ms"]["p95_ms"], 500)
+            self.assertEqual(stats["task_wait_phase_ms"]["p50_ms"], 200)
+            self.assertEqual(stats["task_wait_queued_ms"]["p99_ms"], 300)
+            self.assertEqual(stats["initial_wait_room_resident_ms"]["median_ms"], 1000)
+            for prefix in ("initial", "task"):
+                total = sum(r["value_ms"] for r in samples if r["metric"].startswith(prefix + "_wait_"))
+                self.assertEqual(total, 3200)
+                self.assertEqual(stats[prefix + "_wait_unsampled_ms"]["median_ms"], 2200)
+            self.assertEqual(MODULE.collect_queue_samples(run, {7997}), [])
+
+    def test_nearest_rank_uses_tasks_and_not_sampling_frequency(self):
+        values = [{"metric": "task_wait_running_batch_ms", "value_ms": i} for i in range(20, 0, -1)]
+        stats = MODULE.summarize(values)["task_wait_running_batch_ms"]
+        self.assertEqual([stats[f"p{q}_ms"] for q in (50, 95, 99)], [10, 19, 20])
+
+
 class CollectTests(unittest.TestCase):
     def test_samples_follow_the_metric_definitions(self):
         budget = collect_fixture()
@@ -244,8 +287,121 @@ class CheckTests(unittest.TestCase):
                 ]) + "\n",
                 encoding="utf-8",
             )
-            samples = MODULE.collect_listener_samples(run_dir, {8000})
-            self.assertEqual([s["value_ms"] for s in samples], [2000.0, 3000.0])
+            budget = MODULE.collect(run_dir, "revisit", {8000})
+            self.assertEqual(values(budget, "listener_ms"), [2000.0, 3000.0])
+
+
+class ListenerTimingTests(unittest.TestCase):
+    def sample_run(self, steps, tasks):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "logs").mkdir()
+            (run / "steps.jsonl").write_text("\n".join(map(json.dumps, steps)), encoding="utf-8")
+            (run / "logs/task-history-2026-12-17.jsonl").write_text(
+                "\n".join(map(json.dumps, tasks)), encoding="utf-8")
+            return MODULE.collect(run, "local", {8000})
+
+    def step(self, **changes):
+        return {"dbnum": 8000, "seq": 1, "applied_sesno": 730, "header_sesno_after": 730,
+                "written_at": "2026-12-17T10:00:00.100000000+08:00",
+                "applied_at": "2026-12-17T10:00:00.150000000+08:00", **changes}
+
+    def task(self, **changes):
+        return {"kind": "data_batch", "state": "succeeded", "dbnum": 8000, "task_id": "t1",
+                "start_sesno": 729, "end_sesno": 730, "created_at": "2026-12-17T10:00:00.500+08:00",
+                "started_at": "2026-12-17T10:00:17.500+08:00", "finished_at": "2026-12-17T10:00:18.800+08:00",
+                "result": {"model_verdict": "in_sync", "model_caught_up_at": "2026-12-17T02:00:18.700Z"},
+                **changes}
+
+    def test_write_to_sync_uses_the_same_task_and_only_deducts_its_queue(self):
+        steps = [self.step(half="pages"), self.step(dbnum=7997)]
+        tasks = [self.task(state="failed"), self.task(kind="model"), self.task(start_sesno=1),
+                 self.task(dbnum=7997), self.task(end_sesno=731), self.task()]
+        budget = self.sample_run(steps, tasks)
+        for metric, expected in [("listener_ms", 350), ("write_to_task_ms", 400),
+                                 ("write_to_finish_ms", 18700), ("write_to_sync_ms", 18600),
+                                 ("write_to_sync_no_queue_ms", 1600)]:
+            with self.subTest(metric=metric):
+                self.assertEqual(values(budget, metric), [expected])
+        self.assertEqual({s["step"] for s in budget["samples"] if "step" in s}, {1})
+
+    def test_task_created_before_fixture_exit_does_not_reuse_old_step(self):
+        earlier = self.step(seq=1, written_at=None, applied_at="2026-12-17T09:59:00+08:00")
+        later = self.step(seq=2, applied_at="2026-12-17T10:00:01+08:00")
+        budget = self.sample_run([earlier, later], [self.task()])
+        self.assertEqual(values(budget, "listener_ms"), [])
+        self.assertEqual(values(budget, "write_to_task_ms"), [400])
+        self.assertEqual({s["step"] for s in budget["samples"] if "step" in s}, {2})
+
+    def test_intermediate_or_reverted_headers_invalidate_the_previous_visit(self):
+        old = self.step(written_at=None, applied_at="2026-12-17T09:59:00+08:00")
+        for new in [self.step(half="header", header_sesno_after=0),
+                    self.step(half="pages", header_sesno_after=729), self.step(rollback=True),
+                    self.step(applied_sesno=731, header_sesno_after=731)]:
+            with self.subTest(new=new):
+                budget = self.sample_run([old, new], [self.task()])
+                self.assertEqual(set(budget["summary"]), {"task_queue_ms"})
+
+    def test_duplicates_and_stale_sync_cannot_create_a_second_or_negative_measurement(self):
+        for result in [None, {"model_verdict": "behind", "model_caught_up_at": "2026-12-17T02:00:18.700Z"},
+                       {"model_verdict": "in_sync", "model_caught_up_at": "2026-12-17T01:00:00Z"},
+                       {"model_verdict": "in_sync", "model_caught_up_at": "2026-12-17T03:00:00Z"}]:
+            tasks = [self.task(task_id="later", created_at="2026-12-17T10:00:01+08:00"),
+                     self.task(result=result)]
+            budget = self.sample_run([self.step()], tasks)
+            self.assertEqual(values(budget, "write_to_task_ms"), [400])
+            self.assertEqual(values(budget, "write_to_sync_no_queue_ms"), [])
+
+    def test_old_or_invalid_clocks_do_not_invent_new_timings(self):
+        for bad in [None, "invalid", "2026-12-17T10:00:00", "2026-12-17T10:00:02+08:00"]:
+            budget = self.sample_run([self.step(written_at=bad)], [self.task()])
+            self.assertEqual(values(budget, "listener_ms"), [350])
+            self.assertEqual(values(budget, "write_to_task_ms"), [])
+        missing_header = self.sample_run([self.step(header_sesno_after=None)], [self.task()])
+        self.assertEqual(values(missing_header, "write_to_task_ms"), [])
+
+    def test_local_gate_requires_one_measurement_per_small_task_including_revisits(self):
+        def window(task, size=1):
+            return sample("window_batch_ms", 1600, task=task, dbnum=8000, window="730..=730", elements=size)
+
+        def synced(task, ms):
+            return sample("write_to_sync_no_queue_ms", ms, task=task, dbnum=8000, window="730..=730")
+
+        first = [window("t1"), synced("t1", 5000), window("wide", 3)]
+        self.assertFalse(MODULE.check_local_i04(budget_of(*first))[0])
+        for group in [[], [window("wide", 3)], first + [window("t2")],
+                      first + [synced("missing-log", 6000)],
+                      first + [sample("task_queue_ms", 10, task="missing-log", dbnum=8000, window="731..=731")],
+                      first + [window("t2"), synced("t2", 5000.1)],
+                      first + [synced("t1", 15)], first + [window("t1")]]:
+            with self.subTest(samples=group):
+                self.assertTrue(MODULE.check_local_i04(budget_of(*group))[0])
+
+    def test_local_gate_detects_duplicate_history_and_misclassified_windows(self):
+        # 日志把慢窗写成大窗时，不能跳过任务史里登记的小窗。
+        small = self.task(changes_total=1)
+        for history, count in [([small, small], 1), ([small], 3),
+                               ([self.task(changes_total=3)], 1)]:
+            with self.subTest(history=len(history), count=count):
+                budget = self.sample_run([self.step()], history)
+                budget["samples"].extend([
+                    sample("window_batch_ms", 1000, task="t1", dbnum=8000, window="729..=730", elements=count),
+                    sample("window_batch_ms", 1000, task="t2", dbnum=8000, window="731..=731", elements=1),
+                    sample("write_to_sync_no_queue_ms", 1100, task="t2", dbnum=8000, window="731..=731"),
+                ])
+                self.assertTrue(MODULE.check_local_i04(budget)[0])
+
+    def test_missing_write_receipt_only_fails_the_opt_in_gate(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()) as out:
+            run = Path(td)
+            (run / "DbOption.toml").write_text(DB_OPTION, encoding="utf-8")
+            (run / "stdout.log").write_text(FIRST_PROCESS_LOG, encoding="utf-8")
+            path = run / "budget.json"
+            args = ["collect", str(run), "--out", str(path)]
+            self.assertEqual(MODULE.main(args + ["--check"]), 0)
+            self.assertEqual(MODULE.main(args + ["--local-i04"]), 1)
+            self.assertEqual(MODULE.main(["check", str(path), "--local-i04"]), 1)
+            self.assertIn("INC-I04", out.getvalue())
 
 
 class ServiceLogShapeTests(unittest.TestCase):

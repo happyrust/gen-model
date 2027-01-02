@@ -1,0 +1,8 @@
+
+.boot-panel { padding: 12px 16px; border-top: 1px solid var(--line, #8899aa45); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.boot-panel .boot-line { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.boot-panel .boot-item { padding: 6px 0; border-bottom: 1px solid var(--line, #8899aa45); }
+.boot-panel p { margin: 6px 0; }
+.boot-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; padding: 10px; background: #8194a419; border-radius: 6px; }
+.boot-panel .boot-warning { color: var(--warn, #bb6713); font-weight: 600; }
+.boot-panel .boot-ok { color: var(--ok, #12865e); font-weight: 600; }

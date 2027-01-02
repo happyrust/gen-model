@@ -12,7 +12,7 @@ import { nameRowKey, useNameDiffStore } from '../../stores/nameDiffStore';
 
 const names = useNameDiffStore();
 
-const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(b.at)].filter(Boolean).join('　');
+const batchMeta = (b: NameBatch): string => [b.ok ? '' : b.applied ? '数据已入库，任务部分完成' : '失败', fmtShortTime(b.at)].filter(Boolean).join('　');
 </script>
 
 <template>
@@ -39,9 +39,9 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
       <section class="panel-card" aria-label="怎么读">
         <div class="card-head"><h3 class="card-title">怎么读</h3></div>
         <dl class="q-dl">
-          <dt>按名称</dt><dd>同一个库里名称相同就认作同一个构件，不看参考号</dd>
+          <dt>按名称</dt><dd>同库同名且类型一致时配对，重名不强行合并</dd>
           <dt>换号</dt><dd>名称没变、参考号变了（删掉以后同名重建）；内容一样仍算未修改</dd>
-          <dt>未修改</dt><dd>「全部」里只列换了号的；点「未修改」列出所有的</dd>
+          <dt>未修改</dt><dd>「变化及换号」仅列换号的未修改构件，点「未修改」查看全部</dd>
           <dt>纯元数据</dt><dd>启用提资读取清单后，只改非几何、非提资的元数据属性（例如 FUNC）判为未修改</dd>
           <dt>不出行的</dt><dd>没有名字或自动命名的元素只计数，它们的变化算在所属的有名构件上</dd>
           <dt>只读</dt><dd>这一档只是按需对比库文件，不入库、不生成模型、不写任何表</dd>
@@ -67,8 +67,8 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
             <span v-if="names.loading" class="q-note">正在读取…</span>
           </div>
           <div id="qn-local-filter" class="qn-local" :class="{ hidden: !names.report }" aria-label="本页筛选">
-            <button id="qn-renumbered" type="button" class="chip" :class="{ accent: names.renumberedOnly }" :aria-pressed="names.renumberedOnly ? 'true' : 'false'" @click="names.toggleRenumbered()">仅换号</button>
-            <input id="qn-search" v-model="names.search" type="search" class="qn-search" placeholder="筛选名称 / 类型 / 参考号 / 单元…" aria-label="按关键字筛选当前页">
+            <button id="qn-renumbered" type="button" class="chip" :class="{ accent: names.renumberedOnly }" :aria-pressed="names.renumberedOnly ? 'true' : 'false'" @click="names.toggleRenumbered()">本页仅换号</button>
+            <input id="qn-search" v-model="names.search" type="search" class="qn-search" placeholder="本页搜名称 / 类型 / 参考号 / 单元…" aria-label="按关键字筛选当前页">
             <span id="qn-match-count" class="q-note" :class="{ hidden: !names.report || !names.localFiltered }">当前页匹配 {{ names.rows.length }} / {{ names.rawRows.length }} 行{{ names.report && names.report.truncated ? '（仅筛当前页）' : '' }}</span>
           </div>
         </div>
@@ -109,13 +109,13 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
           </template>
         </div>
         <details id="qn-units" class="qn-more" :class="{ hidden: !names.report }">
-          <summary>交付单元 {{ names.units.total }} 个，其中有变化、换了号或基准有问题的 {{ names.units.notable }} 个{{ names.units.total > names.units.shown.length ? `（只列前 ${names.units.shown.length} 个）` : '' }}</summary>
+          <summary>交付单元 {{ names.units.total }} 个，其中有变化、换了号或基准有问题的 {{ names.units.notable }} 个{{ names.units.total > names.units.shown.length ? `（已显示 ${names.units.shown.length} 个）` : '' }}</summary>
           <div class="table-scroll short">
             <table class="data-table">
               <thead><tr><th>单元</th><th>类型</th><th>类别</th><th>参考号</th><th>基准</th><th>属于它的行</th></tr></thead>
               <tbody id="qn-units-body">
-                <tr v-for="u in names.units.shown" :key="u.name + '|' + u.noun + '|' + u.category" :data-unit="u.name">
-                  <td>{{ u.name }}</td>
+                <tr v-for="u in names.units.shown" :key="u.name + '|' + u.refno + '|' + u.category" :data-unit="u.name">
+                  <td>{{ u.name }}<div v-for="(reason, i) in u.changes" :key="i" class="q-note">{{ reason }}</div></td>
                   <td>{{ u.noun || '—' }}</td>
                   <td><span class="chip" :class="nameCategoryTone(u.category) || undefined">{{ nameCategoryWord(u.category) }}</span><span v-if="u.renumbered" class="chip accent qn-tag">换号</span></td>
                   <td class="cell-mono">{{ nameRefText(u) }}</td>
@@ -126,7 +126,9 @@ const batchMeta = (b: NameBatch): string => [b.ok ? '' : '失败', fmtShortTime(
               </tbody>
             </table>
           </div>
+          <button v-if="names.units.total > names.units.shown.length" type="button" class="btn-sm" data-more-units @click="names.moreUnits()">继续显示交付单元</button>
         </details>
+        <p v-if="names.report?.stale_predecessors?.length" class="q-note">已排除的同名旧记录 · {{ names.report.stale_predecessors.join('、') }}</p>
         <details id="qn-extras" class="qn-more" :class="{ hidden: !names.report }">
           <summary>{{ names.extras.summary }}</summary>
           <ul class="qn-list">

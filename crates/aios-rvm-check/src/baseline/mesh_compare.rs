@@ -304,7 +304,7 @@ mod gen_side {
         // flat projection 同口径。旧数据未遵守此身份时再兼容出边，不做 `WHERE in`
         // 整表扫。
         let relation_key = pe_key.replacen("pe:", "inst_relate:", 1);
-        let columns = "world_trans.d AS wt, insts_flat, booled_id, model_sesno";
+        let columns = "world_trans_d AS wt, insts_flat, booled_id, model_sesno";
         let mut resp = db
             .query(format!("SELECT {columns} FROM {relation_key};"))
             .await

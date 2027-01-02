@@ -11,9 +11,6 @@
     "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
     "AIOS_WATCH_POLL_SECS": "1"
   },
-  "seed": [
-    "UPDATE dbnum_watermark:8000 SET model_sesno = 0;"
-  ],
   "init": {
     "to": 725,
     "records_present": ["24384/24776", "24384/23257"],
@@ -22,6 +19,7 @@
   "steps": [
     {
       "to": 725,
+      "seed_model_sesno_while_down": 0,
       "fail_roots": ["24384/24776"],
       "hold_primary": true,
       "timeout_secs": 420,

@@ -6,7 +6,7 @@
 //!   `elec-013`（#243 S2 型支吊架方钢端距托臂圆板）、`elec-026`（#269 命名规定可配置表）、
 //! 入口：`GET /api/v1/rule-check/attrs/rules` 与 `GET /api/v1/rule-check/attrs/run[?rules=...&refno=...]`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,7 +19,7 @@ use parry3d::math::Point;
 use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomSemantics};
-use super::{MAX_VIOLATIONS_PER_RULE, UNIT, resolve_effective_insulation_mm};
+use super::{MAX_VIOLATIONS_PER_RULE, UNIT};
 use crate::types::{ElementAttributes, aabb_min_distance};
 
 const WORLD_EXTENT: f32 = 1.0e9;
@@ -428,8 +428,18 @@ pub fn select_attr_rules(ids: Option<&[String]>) -> (Vec<&'static AttrRuleSpec>,
 
 // 响应 JSON
 
+/// Per-trigger facts from the evaluator. The legacy detail stays readable
+/// without requiring clients to parse localized prose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FireZoneEvidence {
+    pub condition: String,
+    pub refnos: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AttrViolationJson {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<FireZoneEvidence>,
     pub source_refno: String,
     pub source_noun: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,6 +459,8 @@ pub struct AttrViolationJson {
 
 #[derive(Debug, Serialize)]
 pub struct AttrRuleResultJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -681,8 +693,9 @@ fn attr_with_bran_fallback(refno: RefU64, keys: &[&str], attrs: &dyn ElementAttr
     None
 }
 
+#[cfg(test)]
 fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 {
-    resolve_effective_insulation_mm(refno, None, attrs)
+    super::geometry::resolve_effective_insulation_mm(refno, None, attrs)
 }
 
 fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes, cfg: &super::ScopeNamingConfig) -> bool {
@@ -836,7 +849,7 @@ fn evaluate_room_firezone(
     trays: &[&RoomItem],
     walls: &[&RoomItem],
     cfg: &FireZoneThresholdConfig,
-) -> Option<(Vec<String>, Vec<RefU64>)> {
+) -> Option<(Vec<FireZoneEvidence>, Vec<RefU64>)> {
     // 区分水平托盘（长边在 XY）与垂直托盘（Z ≥ vert_min_height_mm 且 Z 为主轴）
     let mut horiz_raw: Vec<&RoomItem> = Vec::new();
     let mut vert_trays: Vec<&RoomItem> = Vec::new();
@@ -858,7 +871,13 @@ fn evaluate_room_firezone(
         }
     }
 
-    let mut reasons = Vec::new();
+    let mut evidence = Vec::new();
+    let mut record = |condition: String, ids: Vec<RefU64>| {
+        evidence.push(FireZoneEvidence {
+            condition,
+            refnos: ids.into_iter().map(|id| id.to_pdms_str()).collect(),
+        });
+    };
     let mut triggered_refnos: Vec<RefU64> = Vec::new();
     let mut push_ref = |r: RefU64| {
         if !triggered_refnos.contains(&r) {
@@ -984,7 +1003,8 @@ fn evaluate_room_firezone(
             .fold(f64::NEG_INFINITY, f64::max);
         let ceiling_gap = (room_aabb.maxs.z as f64 - top_z).max(0.0);
         if layers >= cfg.horiz_min_layers {
-            reasons.push(format!("水平桥架长≥{:.0}mm 且叠放 {layers} 层（≥{} 层）", cfg.horiz_min_len_mm, cfg.horiz_min_layers));
+            record(format!("水平桥架长≥{:.0}mm 且叠放 {layers} 层（≥{} 层）", cfg.horiz_min_len_mm, cfg.horiz_min_layers),
+                stack.iter().flat_map(|&i| long_runs[i].refnos.iter().copied()).collect());
             for &idx in &stack {
                 for &r in &long_runs[idx].refnos {
                     push_ref(r);
@@ -995,7 +1015,8 @@ fn evaluate_room_firezone(
             && layers == req_exact
             && ceiling_gap <= max_ceil + MEASURE_EPS_MM
         {
-            reasons.push(format!("水平桥架 {layers} 层且顶层距屋顶 {:.0} mm ≤ {:.0} mm", ceiling_gap, max_ceil));
+            record(format!("水平桥架 {layers} 层且顶层距屋顶 {:.0} mm ≤ {:.0} mm", ceiling_gap, max_ceil),
+                stack.iter().flat_map(|&i| long_runs[i].refnos.iter().copied()).collect());
             for &idx in &stack {
                 for &r in &long_runs[idx].refnos {
                     push_ref(r);
@@ -1014,13 +1035,14 @@ fn evaluate_room_firezone(
                 .map(|w| aabb_min_distance(&vert_trays[i].aabb, &w.aabb) as f64)
                 .fold(f64::INFINITY, f64::min);
             if wall_dist <= wall_max + MEASURE_EPS_MM {
-                reasons.push(format!(
+                record(format!(
                     "垂直托盘 {} 高≥{:.0}mm 且距墙 {:.0} mm ≤ {:.0} mm",
                     vert_trays[i].refno.to_pdms_str(),
                     cfg.vert_min_height_mm,
                     wall_dist,
                     wall_max
-                ));
+                ),
+                vec![vert_trays[i].refno]);
                 push_ref(vert_trays[i].refno);
             }
         }
@@ -1045,20 +1067,72 @@ fn evaluate_room_firezone(
             }
         }
         if cluster.len() >= cfg.vert_min_count {
-            reasons.push(format!(
+            record(format!(
                 "垂直托盘高≥{:.0}mm、间距≤{:.0}mm 聚集 {} 个（≥{} 个）",
                 cfg.vert_min_height_mm,
                 cfg.vert_max_spacing_mm,
                 cluster.len(),
                 cfg.vert_min_count
-            ));
+            ),
+                cluster.iter().map(|&i| vert_trays[i].refno).collect());
             for &idx in &cluster {
                 push_ref(vert_trays[idx].refno);
             }
         }
     }
 
-    (!reasons.is_empty()).then_some((reasons, triggered_refnos))
+    (!triggered_refnos.is_empty()).then_some((evidence, triggered_refnos))
+}
+
+/// None means an unrestricted check. An empty selected set must never mean all rooms.
+#[derive(Default)]
+struct FireRoomScope {
+    rooms: BTreeSet<String>,
+    trays: usize,
+    missing: usize,
+    unavailable: bool,
+}
+
+impl FireRoomScope {
+    async fn resolve(
+        host: &dyn crate::host::RuleCheckHost,
+        entries: &[RoomItem],
+        selected: &[RefU64],
+        semantics: &RoomSemantics,
+        attrs: &dyn ElementAttributes,
+    ) -> Self {
+        let mut wanted: HashSet<_> = selected.iter().copied().collect();
+        let mut trays = BTreeSet::new();
+        let mut matched = HashSet::new();
+        for e in entries {
+            if !CABLE_TRAY_NOUNS.contains(&e.noun.as_str()) {
+                continue;
+            }
+            if wanted.contains(&e.refno) {
+                matched.insert(e.refno);
+                trays.insert(e.refno);
+            }
+            if let Some(bran) = tray_owner_bran(e.refno, attrs).filter(|r| wanted.contains(r)) {
+                matched.insert(bran);
+                trays.insert(e.refno);
+            }
+        }
+        wanted.retain(|r| !matched.contains(r) && attrs.noun_of(*r)
+            .is_none_or(|noun| noun == "BRAN" || CABLE_TRAY_NOUNS.contains(&noun.as_str())));
+        let mut result = Self { trays: trays.len(), missing: wanted.len(), ..Default::default() };
+        if !trays.is_empty() {
+            let keys: Vec<_> = trays.into_iter().collect();
+            match host.selected_room_ids(&keys, semantics, attrs).await {
+                Ok(rooms) => result.rooms = rooms,
+                Err(_) => result.unavailable = true,
+            }
+        }
+        result
+    }
+}
+
+fn fire_zone_rule(kind: AttrRuleKind) -> bool {
+    matches!(kind, AttrRuleKind::DiffusiveFireZone | AttrRuleKind::LocalizedFireZone)
 }
 
 // 核心评测入口（纯内存，单测与生产共用）
@@ -1070,6 +1144,28 @@ pub fn evaluate_attrs(
     scope_order: Option<&[RefU64]>,
     attrs: &dyn ElementAttributes,
     config: &AttrRuleConfig,
+) -> AttrRuleCheckResponse {
+    evaluate_attrs_limited(
+        semantics,
+        entries,
+        ids,
+        scope_order,
+        attrs,
+        config,
+        MAX_VIOLATIONS_PER_RULE,
+        None,
+    )
+}
+
+fn evaluate_attrs_limited(
+    semantics: &RoomSemantics,
+    entries: &[RoomItem],
+    ids: Option<&[String]>,
+    scope_order: Option<&[RefU64]>,
+    attrs: &dyn ElementAttributes,
+    config: &AttrRuleConfig,
+    limit: usize,
+    fire_scope: Option<&FireRoomScope>,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
     let scope_set: Option<HashSet<RefU64>> = scope_order.map(|s| s.iter().copied().collect());
@@ -1096,6 +1192,12 @@ pub fn evaluate_attrs(
         merged_entries = Some(buf);
     }
     let entries: &[RoomItem] = merged_entries.as_deref().unwrap_or(entries);
+    // 选集限定被检查的源对象。障碍物、墙、孔洞和同组构件仍从完整模型取。
+    let selected = |item: &RoomItem| {
+        scope.is_none_or(|ids| {
+            ids.contains(&item.refno) || attrs.branch_root_of(item.refno).is_some_and(|id| ids.contains(&id))
+        })
+    };
     let entries_tree: std::sync::OnceLock<AccelerationTree> = std::sync::OnceLock::new();
     let get_intersecting_in_order = |probe: &Aabb| -> Vec<&RoomItem> {
         let tree = entries_tree.get_or_init(|| {
@@ -1133,7 +1235,11 @@ pub fn evaluate_attrs(
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
         let mut checked_items = 0usize;
+        let mut missing_pairs = 0;
+        let mut missing_reference = 0;
+        let mut missing_input = 0;
         let mut violations: Vec<AttrViolationJson> = Vec::new();
+        let mut room_coverage = crate::coverage::Coverage::checked("room", 0);
         match rule.kind {
             AttrRuleKind::WalkwayClearance => {
                 let boxes: Vec<&RoomItem> = entries
@@ -1164,6 +1270,7 @@ pub fn evaluate_attrs(
                             - wb.aabb.mins.z.max(cand.aabb.mins.z);
                         if ox > 1.0 && oy > 1.0 && oz > 1.0 {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: wb.refno.to_pdms_str(),
                                 source_noun: wb.noun.clone(),
                                 target_refno: Some(cand.refno.to_pdms_str()),
@@ -1189,6 +1296,7 @@ pub fn evaluate_attrs(
                     let (width, _) = walkway_local_width_height_mm(wb, attrs);
                     if width + MEASURE_EPS_MM < config.walkway_min_width_mm {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1213,6 +1321,7 @@ pub fn evaluate_attrs(
                     let (_, height) = walkway_local_width_height_mm(wb, attrs);
                     if height + MEASURE_EPS_MM < config.walkway_min_height_mm {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1233,11 +1342,12 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::HydrogenPipeRestrictions => {
                 for item in entries
-                    .iter()
+                    .iter().filter(|item| selected(item))
                     .filter(|e| PIPE_NOUNS.contains(&e.noun.as_str()))
                 {
                     let bran = attrs.branch_root_of(item.refno);
                     let Some(fluid) = super::resolve_fluid_medium(item.refno, bran, attrs) else {
+                        missing_input += 1;
                         continue;
                     };
                     let fu = fluid.to_ascii_uppercase();
@@ -1271,6 +1381,7 @@ pub fn evaluate_attrs(
                         });
                         if is_short {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: item.refno.to_pdms_str(),
                                 source_noun: item.noun.clone(),
                                 target_refno: None,
@@ -1285,6 +1396,7 @@ pub fn evaluate_attrs(
                     }
                     if has_socket_weld_marker(item.refno, attrs) {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1304,7 +1416,7 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::Cl6000BranchFittingRestriction => {
                 for item in entries
-                    .iter()
+                    .iter().filter(|item| selected(item))
                     .filter(|e| BRANCH_FITTING_NOUNS.contains(&e.noun.as_str()))
                 {
                     let bran = attrs.branch_root_of(item.refno);
@@ -1358,6 +1470,7 @@ pub fn evaluate_attrs(
                         .any(|code| item_text.contains(&code.to_ascii_uppercase()));
                     if !allowed {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1379,7 +1492,7 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationConsistency => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str())
+                    selected(e) && PIPE_NOUNS.contains(&e.noun.as_str())
                         && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
@@ -1388,19 +1501,25 @@ pub fn evaluate_attrs(
                     }
                     let Some(up_raw) = attr_with_bran_fallback(bran, &["HREF", "CREF"], attrs)
                     else {
+                        missing_input += 1;
                         continue;
                     };
                     let Ok(up_ref) = RefU64::from_str(up_raw.trim()) else {
+                        missing_input += 1;
                         continue;
                     };
                     if up_ref.0 == 0 {
+                        missing_input += 1;
                         continue;
                     }
+                    let (Some(up_insu),Some(self_insu))=(crate::geometry::resolved_layer(up_ref,None,attrs),crate::geometry::resolved_layer(bran,None,attrs)) else {
+                        missing_input+=1;
+                        continue;
+                    };
                     checked_items += 1;
-                    let up_insu = effective_insulation_mm(up_ref, attrs);
-                    let self_insu = effective_insulation_mm(bran, attrs);
                     if up_insu <= 0.0 && self_insu > 0.0 {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: Some(up_ref.to_pdms_str()),
@@ -1422,14 +1541,18 @@ pub fn evaluate_attrs(
             AttrRuleKind::ItubInsulationThickness40 => {
                 let mut seen_brans: HashSet<RefU64> = HashSet::new();
                 for item in entries.iter().filter(|e| {
-                    PIPE_NOUNS.contains(&e.noun.as_str())
+                    selected(e) && PIPE_NOUNS.contains(&e.noun.as_str())
                         && is_itub_item(e.refno, attrs, &scope_naming_cfg)
                 }) {
                     let bran = attrs.branch_root_of(item.refno).unwrap_or(item.refno);
                     if !seen_brans.insert(bran) {
                         continue;
                     }
-                    let insu = effective_insulation_mm(bran, attrs) as f64;
+                    let Some(mm) = crate::geometry::resolved_layer(bran,None,attrs) else {
+                        missing_input+=1;
+                        continue;
+                    };
+                    let insu=f64::from(mm);
                     if insu <= 0.0 {
                         continue;
                     }
@@ -1438,6 +1561,7 @@ pub fn evaluate_attrs(
                         > config.itub_insulation_tol_mm
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1460,7 +1584,7 @@ pub fn evaluate_attrs(
                 // `OwnerBran` 层级按 (spec_idx, bran_refno) 聚合子件后只校验一次 BRAN 名称（#414）。
                 let mut bran_groups: std::collections::BTreeMap<(usize, RefU64), Vec<RefU64>> =
                     std::collections::BTreeMap::new();
-                for item in entries {
+                for item in entries.iter().filter(|item| selected(item)) {
                     let Some((spec_idx, spec)) =
                         config.naming_rules.iter().enumerate().find(|(_, r)| {
                             r.nouns.iter().any(|n| n.eq_ignore_ascii_case(&item.noun))
@@ -1481,6 +1605,7 @@ pub fn evaluate_attrs(
                     let trimmed = name.trim();
                     if let Some(reason) = check_naming_spec(trimmed, spec) {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1514,6 +1639,7 @@ pub fn evaluate_attrs(
                             }
                         }
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1549,6 +1675,7 @@ pub fn evaluate_attrs(
                     for j in (i + 1)..trays.len() {
                         let (a, rank_a, ref code_a) = trays[i];
                         let (b, rank_b, ref code_b) = trays[j];
+                        if !selected(a) && !selected(b) { continue; }
                         if !xy_overlaps(&a.aabb, &b.aabb) {
                             continue;
                         }
@@ -1576,6 +1703,7 @@ pub fn evaluate_attrs(
                                 continue;
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: upper.refno.to_pdms_str(),
                                 source_noun: upper.noun.clone(),
                                 target_refno: Some(lower.refno.to_pdms_str()),
@@ -1614,6 +1742,7 @@ pub fn evaluate_attrs(
                     for j in (i + 1)..trays.len() {
                         let (a, ref ga, ref sa) = trays[i];
                         let (b, ref gb, ref sb) = trays[j];
+                        if !selected(a) && !selected(b) { continue; }
                         let same_support_tag = sa.is_some() && sa == sb;
                         let same_vertical_rack = sa.is_none()
                             && sb.is_none()
@@ -1634,6 +1763,7 @@ pub fn evaluate_attrs(
                                 continue;
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: a.refno.to_pdms_str(),
                                 source_noun: a.noun.clone(),
                                 target_refno: Some(b.refno.to_pdms_str()),
@@ -1660,8 +1790,26 @@ pub fn evaluate_attrs(
                 } else {
                     (&config.localized_fire, "yellow", "局部性火灾分区")
                 };
+                let mut outstanding = fire_scope.map(|s| s.rooms.clone());
+                if let Some(s) = fire_scope {
+                    room_coverage.selected_items = Some(s.trays);
+                    room_coverage.reason("missing_tray_geometry", s.missing);
+                    if s.unavailable {
+                        room_coverage.reason("room_membership_unavailable", 1);
+                    }
+                } else if scope_order.is_some() {
+                    // The pure entry point lacks an authoritative membership adapter.
+                    room_coverage.reason("room_membership_unavailable", 1);
+                } else if semantics.blocks.is_empty() {
+                    room_coverage.reason("room_semantics_empty", 1);
+                }
                 for block in &semantics.blocks {
-                    let Some(room_aabb) = block.aabb else {
+                    if scope_order.is_some() && !outstanding.as_mut()
+                        .is_some_and(|ids| ids.remove(&block.room.refno().to_string())) {
+                        continue;
+                    }
+                    let Some(room_aabb) = block.evaluation_bounds() else {
+                        block.record_gap(&mut room_coverage);
                         continue;
                     };
                     let room_trays: Vec<&RoomItem> = entries
@@ -1669,10 +1817,15 @@ pub fn evaluate_attrs(
                         .filter(|e| {
                             CABLE_TRAY_NOUNS.contains(&e.noun.as_str())
                                 && e.aabb.intersects(&room_aabb)
-                                && scope.is_none_or(|s| s.contains(&e.refno))
                         })
                         .collect();
                     if room_trays.is_empty() {
+                        if fire_scope.is_some() {
+                            room_coverage.miss("missing_tray_geometry", 1);
+                            room_coverage.unchecked_rooms.push(block.room_num.clone());
+                        } else {
+                            room_coverage.not_applicable += 1;
+                        }
                         continue;
                     }
                     checked_items += 1;
@@ -1682,10 +1835,12 @@ pub fn evaluate_attrs(
                             WALL_NOUNS.contains(&e.noun.as_str()) && e.aabb.intersects(&room_aabb)
                         })
                         .collect();
-                    if let Some((reasons, trig_refs)) =
+                    if let Some((evidence, trig_refs)) =
                         evaluate_room_firezone(&room_aabb, &room_trays, &room_walls, cfg)
                     {
+                        let reasons = evidence.iter().map(|item| item.condition.as_str()).collect::<Vec<_>>().join("；");
                         violations.push(AttrViolationJson {
+                            evidence,
                             source_refno: block.room.refno().to_pdms_str(),
                             source_noun: "ROOM".into(),
                             target_refno: None,
@@ -1694,9 +1849,13 @@ pub fn evaluate_attrs(
                             threshold_mm: None,
                             highlight_color: Some(color),
                             highlight_refnos: trig_refs.iter().map(|r| r.to_pdms_str()).collect(),
-                            detail: format!("房间 {} 判定为{}：{}", block.room_num, label, reasons.join("；")),
+                            detail: format!("房间 {} 判定为{}：{}", block.room_num, label, reasons),
                         });
                     }
+                }
+                if let Some(missing) = outstanding {
+                    room_coverage.miss("room_not_found", missing.len());
+                    room_coverage.unchecked_rooms.extend(missing);
                 }
             }
             AttrRuleKind::CableTrayFirezoneTrainMatch => {
@@ -1712,18 +1871,20 @@ pub fn evaluate_attrs(
                     })
                     .collect();
                 for block in &semantics.blocks {
-                    let Some(room_aabb) = block.aabb else {
-                        continue;
-                    };
-                    let Some((fz_code, room_train)) = room_trains.get(block.room_num.as_str())
-                    else {
+                    let Some(room_aabb) = block.evaluation_bounds() else {
                         continue;
                     };
                     for tray in entries.iter().filter(|e| {
-                        CABLE_TRAY_NOUNS.contains(&e.noun.as_str()) && e.aabb.intersects(&room_aabb)
+                        selected(e) && CABLE_TRAY_NOUNS.contains(&e.noun.as_str()) && e.aabb.intersects(&room_aabb)
                     }) {
+                        let Some((fz_code, room_train)) = room_trains.get(block.room_num.as_str())
+                        else {
+                            missing_input += 1;
+                            continue;
+                        };
                         let name = tray_effective_name(tray.refno, attrs);
                         let Some(group) = config.tray_sequence.resolve_group(&name) else {
+                            missing_input += 1;
                             continue;
                         };
                         let Some(tray_train) = config.tray_sequence.firezone_train_of(&group)
@@ -1733,6 +1894,7 @@ pub fn evaluate_attrs(
                         checked_items += 1;
                         if tray_train != *room_train {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: tray.refno.to_pdms_str(),
                                 source_noun: tray.noun.clone(),
                                 target_refno: Some(block.room.refno().to_pdms_str()),
@@ -1759,14 +1921,16 @@ pub fn evaluate_attrs(
                 // 通风#6（#292）：手动按序点选支吊架，逐对测距并标注方向不一致
                 if let Some(ordered) = scope_order {
                     let by_ref: HashMap<RefU64, &RoomItem> = entries.iter().map(|e| (e.refno, e)).collect();
-                    let selected: Vec<&RoomItem> = ordered
-                        .iter()
-                        .filter_map(|r| by_ref.get(r).copied())
-                        .collect();
+                    for id in ordered.iter().filter(|id| !by_ref.contains_key(id)) {
+                        warnings.push(format!("支吊架 {} 缺少几何，涉及的相邻段未检查", id.to_pdms_str()));
+                    }
                     let mut prev_dir: Option<[f64; 3]> = None;
-                    for pair in selected.windows(2) {
-                        let a = pair[0];
-                        let b = pair[1];
+                    for pair in ordered.windows(2) {
+                        let (Some(a), Some(b)) = (by_ref.get(&pair[0]), by_ref.get(&pair[1])) else {
+                            missing_pairs += 1;
+                            prev_dir = None;
+                            continue;
+                        };
                         let ca = a.aabb.center();
                         let cb = b.aabb.center();
                         let dx = (cb.x - ca.x) as f64;
@@ -1795,6 +1959,7 @@ pub fn evaluate_attrs(
                                 tags.push("【方向不一致】".into());
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: a.refno.to_pdms_str(),
                                 source_noun: a.noun.clone(),
                                 target_refno: Some(b.refno.to_pdms_str()),
@@ -1817,7 +1982,7 @@ pub fn evaluate_attrs(
             }
             AttrRuleKind::InstOperatorMaintenanceSpace => {
                 // 仪控#20（#220 / #425）：仪表或小三箱前向（P80/操作面）1.5×1.0 m、高 2.0 m 检修操作空间内不得有障碍物
-                for item in entries {
+                for item in entries.iter().filter(|item| selected(item)) {
                     if !super::is_inst_or_small_box_item(
                         item.refno,
                         &item.noun,
@@ -1915,6 +2080,7 @@ pub fn evaluate_attrs(
                             continue;
                         }
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(cand.refno.to_pdms_str()),
@@ -1949,7 +2115,7 @@ pub fn evaluate_attrs(
                     let dz = (b.mins.z - p[2]).max(p[2] - b.maxs.z).max(0.0) as f64;
                     (dx * dx + dy * dy + dz * dz).sqrt()
                 };
-                for item in entries {
+                for item in entries.iter().filter(|item| selected(item)) {
                     if matches!(
                         item.noun.as_str(),
                         "TUBE"
@@ -2044,10 +2210,12 @@ pub fn evaluate_attrs(
                             }
                         }
                     }
+                    if worst.is_none() { missing_reference += 1; }
                     if let Some((dist, tgt_ref)) = worst
                         && dist + MEASURE_EPS_MM < 200.0
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2104,7 +2272,11 @@ pub fn evaluate_attrs(
                     }
                 }
                 for (stru_ref, (boxes, beams)) in s2_groups {
+                    if scope.is_some_and(|ids| !ids.contains(&stru_ref) && !boxes.iter().chain(&beams).any(|e| selected(e))) {
+                        continue;
+                    }
                     if boxes.is_empty() || beams.is_empty() {
+                        missing_input += 1;
                         continue;
                     }
                     checked_items += 1;
@@ -2158,6 +2330,7 @@ pub fn evaluate_attrs(
                         let mut hl = vec![stru_ref.to_pdms_str()];
                         hl.extend(boxes.iter().map(|b| b.refno.to_pdms_str()));
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: stru_ref.to_pdms_str(),
                             source_noun: "STRU".into(),
                             target_refno: Some(worst_box_ref.to_pdms_str()),
@@ -2192,7 +2365,7 @@ pub fn evaluate_attrs(
                     })
                     .collect();
                 for item in entries
-                    .iter()
+                    .iter().filter(|item| selected(item))
                     .filter(|e| PLATE_NOUNS.contains(&e.noun.as_str()))
                 {
                     let jgobjbase = jgobjbase_of(item.refno, attrs);
@@ -2253,10 +2426,12 @@ pub fn evaluate_attrs(
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
+                    if nearest.is_none() { missing_reference += 1; }
                     if let Some((dist, tgt_ref, kind_label)) = nearest
                         && dist + MEASURE_EPS_MM < threshold
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2302,6 +2477,7 @@ pub fn evaluate_attrs(
                     .collect();
                 let (solid_openings, solid_opening_set) = get_solid_openings();
                 for &open in solid_openings {
+                    if !selected(open) { continue; }
                     let jgobjbase = jgobjbase_of(open.refno, attrs);
                     let text = [
                         attrs.name_of(open.refno),
@@ -2335,10 +2511,12 @@ pub fn evaluate_attrs(
                             })
                             .map(|f| ((open.aabb.mins.z - f.aabb.maxs.z).max(0.0) as f64, f.refno))
                             .min_by(|a, b| a.0.total_cmp(&b.0));
+                        if floor_gap.is_none() { missing_reference += 1; }
                         if let Some((h, floor_ref)) = floor_gap
                             && h + MEASURE_EPS_MM < 2000.0
                         {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: Some(floor_ref.to_pdms_str()),
@@ -2369,6 +2547,7 @@ pub fn evaluate_attrs(
                         });
                         if !has_mesh {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: None,
@@ -2391,7 +2570,7 @@ pub fn evaluate_attrs(
                 let mut supp_container_cache: HashMap<RefU64, bool> = HashMap::new();
                 let mut supp_item_cache: HashMap<RefU64, bool> = HashMap::new();
                 for valve in entries
-                    .iter()
+                    .iter().filter(|item| selected(item))
                     .filter(|e| matches!(e.noun.as_str(), "DAMP" | "VALV"))
                 {
                     let text = [
@@ -2416,6 +2595,7 @@ pub fn evaluate_attrs(
                     });
                     if !supported {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: valve.refno.to_pdms_str(),
                             source_noun: valve.noun.clone(),
                             target_refno: None,
@@ -2431,9 +2611,37 @@ pub fn evaluate_attrs(
             }
         }
         let violation_total = violations.len();
-        let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-        violations.truncate(MAX_VIOLATIONS_PER_RULE);
+        let truncated = violation_total > limit;
+        violations.truncate(limit);
+        let manual = rule.id == "hvac-006";
+        let unit = match rule.kind {
+            AttrRuleKind::HvacOrderedSupportSpacing | AttrRuleKind::CableTrayLayerOrder
+                | AttrRuleKind::CableTraySupportSequenceExclusion => "pair",
+            AttrRuleKind::DiffusiveFireZone | AttrRuleKind::LocalizedFireZone => "room",
+            AttrRuleKind::ItubInsulationConsistency | AttrRuleKind::ItubInsulationThickness40 => "bran",
+            _ => "item",
+        };
+        checked_items = checked_items.saturating_sub(missing_reference);
+        let mut coverage = crate::coverage::Coverage::checked(unit, checked_items);
+        coverage.miss("missing_reference", missing_reference);
+        coverage.miss("missing_rule_input", missing_input);
+        if fire_zone_rule(rule.kind) {
+            room_coverage.checked = checked_items;
+            room_coverage.applicable += checked_items;
+            coverage = room_coverage;
+        } else if rule.kind == AttrRuleKind::CableTrayFirezoneTrainMatch {
+            if semantics.blocks.is_empty() { coverage.reason("room_semantics_empty", 1); }
+            for block in semantics.blocks.iter().filter(|b| b.evaluation_bounds().is_none()) {
+                block.record_gap(&mut coverage);
+            }
+        }
+        coverage.miss("missing_support_geometry", missing_pairs);
+        let mut assessment = crate::coverage::Assessment::new(coverage, rule.requirement, violation_total, violations.len());
+        if manual && scope_order.is_none_or(|v| v.len() < 2) {
+            assessment.verdict = crate::coverage::Verdict::ManualRequired;
+        }
         results.push(AttrRuleResultJson {
+            assessment,
             id: rule.id,
             issue: rule.issue,
             discipline: rule.discipline,
@@ -2471,6 +2679,16 @@ pub async fn run_with_host(
     scope: Option<Vec<RefU64>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> AttrRuleCheckResponse {
+    run_with_host_limited(host, ids, scope, attrs, MAX_VIOLATIONS_PER_RULE).await
+}
+
+pub(crate) async fn run_with_host_limited(
+    host: &dyn crate::host::RuleCheckHost,
+    ids: Option<Vec<String>>,
+    scope: Option<Vec<RefU64>>,
+    attrs: Arc<dyn ElementAttributes>,
+    limit: usize,
+) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
     let attrs: Arc<dyn ElementAttributes> = Arc::new(super::MemoizedElementAttributes::new(attrs));
     let (semantics, mut extra_warnings) = match room::load_with_host(host).await {
@@ -2480,6 +2698,7 @@ pub async fn run_with_host(
             vec![format!("房间语义加载跳过（火灾分区/序列一致项为空）: {err}")],
         ),
     };
+    let missing_semantics = !extra_warnings.is_empty();
     let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
         let (state_label, ready) = host.spatial_tree_state();
@@ -2500,6 +2719,7 @@ pub async fn run_with_host(
         };
         (entries, state_label, ready)
     };
+    let mut opening_gaps = Default::default();
     if !ready {
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
     } else {
@@ -2510,16 +2730,23 @@ pub async fn run_with_host(
         if needs_neg_openings {
             let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
             let neg_openings = super::load_negative_openings_with_host(host, Arc::clone(&attrs)).await;
-            for (refno, noun, aabb) in neg_openings.iter() {
+            opening_gaps = neg_openings.gaps;
+            for (refno, noun, aabb) in neg_openings.entries.iter() {
                 if !existing.contains(refno) {
                     entries.push(RoomItem { refno: *refno, noun: noun.clone(), aabb: *aabb, });
                 }
             }
         }
     }
+    let fire_scope = match scope.as_deref() {
+        Some(selected) if select_attr_rules(ids.as_deref()).0.iter().any(|r| fire_zone_rule(r.kind)) => {
+            Some(FireRoomScope::resolve(host, &entries, selected, &semantics, attrs.as_ref()).await)
+        }
+        _ => None,
+    };
     let config = AttrRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
-        evaluate_attrs(&semantics, &entries, ids.as_deref(), scope.as_deref(), attrs.as_ref(), &config)
+        evaluate_attrs_limited(&semantics, &entries, ids.as_deref(), scope.as_deref(), attrs.as_ref(), &config, limit, fire_scope.as_ref())
     })
     .await
     .unwrap_or_else(|join| AttrRuleCheckResponse {
@@ -2530,6 +2757,21 @@ pub async fn run_with_host(
         warnings: vec![format!("属性规则评测任务异常结束: {join}")],
     });
     response.tree_state = tree_state;
+    for row in &mut response.results {
+        if ATTR_RULES.iter().any(|r| r.id == row.id && rule_needs_negative_openings(r.kind)) {
+            row.assessment.mark_opening_gaps(&opening_gaps, row.violation_total);
+            row.checked_items = row.assessment.coverage.checked;
+        }
+        if row.assessment.verdict == crate::coverage::Verdict::ManualRequired {
+            continue;
+        }
+        if !ready {
+            row.assessment.unavailable("tree_not_ready", row.violation_total);
+        } else if missing_semantics && matches!(row.id, "elec-042" | "elec-043" | "elec-044") {
+            row.assessment
+                .unavailable("room_semantics_unavailable", row.violation_total);
+        }
+    }
     response.warnings.extend(extra_warnings);
     response.elapsed_ms = t0.elapsed().as_millis();
     response
@@ -2615,6 +2857,7 @@ mod tests {
             st.ancestors.insert((RefU64(bran), "SITE"), (RefU64(701), "/1RRA-INSTHB".into()));
             st.ancestors.insert((RefU64(bran), "ZONE"), (RefU64(702), "/1RCP-ITUB".into()));
         }
+        st.attrs.insert((RefU64(800), "INSU"), "0".into());
         st.attrs.insert((RefU64(910), "HREF"), RefU64(800).to_pdms_str());
         st.attrs.insert((RefU64(910), "INSU"), "50mm".into());
         st.attrs.insert((RefU64(911), "HREF"), RefU64(801).to_pdms_str());
@@ -2671,6 +2914,66 @@ mod tests {
         assert_eq!(res.results[0].violation_total, 1); // 026: item 1 缺少 '-'
         assert_eq!(res.results[1].violation_total, 1); // 035: LV(2) 在 MV(1) 上方
         assert_eq!(res.results[2].violation_total, 1); // 036: A(1) 与 B(2) 同架互斥，S2(A+I+PAMS1) 通过
+    }
+
+    #[tokio::test]
+    async fn local_fire_checks_expand_to_all_members_of_selected_rooms_only() {
+        use crate::host::test_support::InMemoryRuleCheckHost;
+        use crate::coverage::Verdict;
+        let mut sem = RoomSemantics::default();
+        let mut entries = Vec::new();
+        for i in 0..3 {
+            let x = i as f32 * 10000.;
+            let mut room = single_room(&format!("R{i}"), 100+i, [x, 0., 0.], [x+6000., 4000., 3500.]);
+            sem.blocks.append(&mut room.blocks);
+            for j in 0..4 {
+                let z = 1000. + 400. * j as f32;
+                entries.push(item(1+i*4+j, "CTRAY", [x+500.,500.,z], [x+4000.,850.,z+100.]));
+            }
+        }
+        let mut attrs = stub();
+        attrs.brans.insert(RefU64(1), RefU64(99));
+        let mut host = InMemoryRuleCheckHost::default();
+        host.element_rooms.insert(RefU64(1), BTreeSet::from(["R0".into(), "R1".into()]));
+        let ids = ["elec-042".into(), "elec-043".into()];
+        let selected = [RefU64(99), RefU64(1), RefU64(1)];
+        let scope = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        let run = |sem: &RoomSemantics, scope: &FireRoomScope| {
+            evaluate_attrs_limited(sem, &entries, Some(&ids), Some(&selected), &attrs,
+                &AttrRuleConfig::default(), 500, Some(scope))
+        };
+        let all = evaluate_attrs(&sem, &entries, Some(&ids), None, &attrs, &AttrRuleConfig::default());
+        for (local, global) in run(&sem, &scope).results.iter().zip(all.results) {
+            assert_eq!(global.violation_total, 3);
+            let first = &local.violations[0];
+            assert!(!first.evidence.is_empty());
+            assert!(first.evidence.iter().all(|fact| first.detail.contains(&fact.condition)
+                && !fact.refnos.is_empty() && fact.refnos.iter().all(|id| first.highlight_refnos.contains(id))));
+            let rows = crate::store::normalize_attr_results("proof", std::slice::from_ref(local), &mut 0);
+            assert_eq!(rows[0].evidence.as_ref(), Some(&first.evidence));
+            assert_eq!((local.checked_items, local.violation_total), (2, 2));
+            assert_eq!(local.assessment.coverage.selected_items, Some(1));
+            assert_eq!(local.violations[0].highlight_refnos, global.violations[0].highlight_refnos);
+            assert_eq!(local.violations[1].room_num.as_deref(), Some("R1"));
+        }
+        sem.blocks[1].missing_panels = 1;
+        let mixed = run(&sem, &scope);
+        let row = &mixed.results[0];
+        assert_eq!((row.checked_items, row.violation_total, row.assessment.coverage.unchecked), (1, 1, 1));
+        assert_eq!(row.assessment.coverage.unchecked_rooms, ["R1"]);
+        assert_eq!(row.assessment.verdict, Verdict::Violated);
+        sem.blocks[1].missing_panels = 0;
+        let restored = run(&sem, &scope);
+        assert!(restored.results.iter().all(|r| r.violation_total == 2
+            && !r.assessment.coverage.incomplete()));
+        host.element_rooms.clear();
+        let empty = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        assert_eq!(run(&sem, &empty).results[0].assessment.verdict, Verdict::NotApplicable);
+        host.element_rooms.insert(RefU64(1), BTreeSet::from(["unknown".into()]));
+        let failed = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        let missing = run(&sem, &failed);
+        assert_eq!(missing.results[0].assessment.verdict, Verdict::Uncheckable);
+        assert_eq!(missing.results[0].assessment.coverage.reasons["room_membership_unavailable"], 1);
     }
 
     #[test]
@@ -2767,6 +3070,18 @@ mod tests {
         assert_eq!(res.results[0].checked_items, 2);
         assert_eq!(res.results[0].violation_total, 1);
         assert_eq!(res.results[0].violations[0].source_refno, RefU64(1).to_pdms_str());
+        for (id, hits) in [(1, 1), (2, 0)] {
+            let scoped = evaluate_attrs(
+                &RoomSemantics::default(),
+                &entries,
+                Some(&["inst-020".into()]),
+                Some(&[RefU64(id)]),
+                &st,
+                &AttrRuleConfig::default(),
+            );
+            assert_eq!(scoped.results[0].checked_items, 1);
+            assert_eq!(scoped.results[0].violation_total, hits);
+        }
     }
 
     #[test]
@@ -3130,26 +3445,29 @@ mod tests {
         // 构造真实 E3D ISPE 选型树：SPEC(500, QUES=TYPE) -> SELE(501, TANS=INSU, QUES=TEMP)
         // -> SPCO(503, ANSW=10, MAXA=50, CATR=600[PARA=80 => 径向 40mm])
         // -> SPCO(504, ANSW=100, MAXA=300, CATR=601[PARA=100 => 径向 50mm])
-        st.attrs.insert((RefU64(500), "QUES"), "TYPE".into());
-        st.children.insert(RefU64(500), vec![(RefU64(501), "SELE".into())]);
-        st.attrs.insert((RefU64(501), "TANS"), "INSU".into());
-        st.attrs.insert((RefU64(501), "QUES"), "TEMP".into());
-        st.children.insert(RefU64(501), vec![(RefU64(502), "SELE".into())]);
-        st.attrs.insert((RefU64(502), "ANSW"), "60".into());
-        st.attrs.insert((RefU64(502), "MAXA"), "120".into());
-        st.attrs.insert((RefU64(502), "QUES"), "PBOR".into());
-        st.children.insert(RefU64(502), vec![(RefU64(503), "SPCO".into()), (RefU64(504), "SPCO".into())]);
-        st.attrs.insert((RefU64(503), "ANSW"), "10".into());
-        st.attrs.insert((RefU64(503), "MAXA"), "50".into());
-        st.attrs.insert((RefU64(503), "CATR"), RefU64(600).to_pdms_str());
-        st.attrs.insert((RefU64(600), "PARA"), "80".into());
-        st.attrs.insert((RefU64(504), "ANSW"), "100".into());
-        st.attrs.insert((RefU64(504), "MAXA"), "300".into());
-        st.attrs.insert((RefU64(504), "CATR"), RefU64(601).to_pdms_str());
-        st.attrs.insert((RefU64(601), "PARA"), "100".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 500), "TYPE"), "SPEC".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "GTYP"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 601), "GTYP"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 500), "QUES"), "TYPE".into());
+        st.children.insert(RefU64::from_two_nums(12345, 500), vec![(RefU64::from_two_nums(12345, 501), "SELE".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 501), "TANS"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 501), "QUES"), "TEMP".into());
+        st.children.insert(RefU64::from_two_nums(12345, 501), vec![(RefU64::from_two_nums(12345, 502), "SELE".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "ANSW"), "60".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "MAXA"), "120".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "QUES"), "PBOR".into());
+        st.children.insert(RefU64::from_two_nums(12345, 502), vec![(RefU64::from_two_nums(12345, 503), "SPCO".into()), (RefU64::from_two_nums(12345, 504), "SPCO".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "ANSW"), "10".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "MAXA"), "50".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "CATR"), RefU64::from_two_nums(12345, 600).to_pdms_str());
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "PARA"), "80".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "ANSW"), "100".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "MAXA"), "300".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "CATR"), RefU64::from_two_nums(12345, 601).to_pdms_str());
+        st.attrs.insert((RefU64::from_two_nums(12345, 601), "PARA"), "100".into());
         for (item_id, bran_id, hbor) in [(1u64, 901u64, "20"), (2u64, 902u64, "150")] {
             st.brans.insert(RefU64(item_id), RefU64(bran_id));
-            st.attrs.insert((RefU64(bran_id), "ISPE"), RefU64(500).to_pdms_str());
+            st.attrs.insert((RefU64(bran_id), "ISPE"), RefU64::from_two_nums(12345, 500).to_pdms_str());
             st.attrs.insert((RefU64(bran_id), "TEMP"), "80".into());
             st.attrs.insert((RefU64(bran_id), "HBOR"), hbor.into());
             st.ancestors.insert((RefU64(bran_id), "SITE"), (RefU64(700), "/1INSTHB".into()));
@@ -3157,6 +3475,11 @@ mod tests {
         }
         assert!((effective_insulation_mm(RefU64(1), &st) - 40.0).abs() < 1e-3);
         assert!((effective_insulation_mm(RefU64(2), &st) - 50.0).abs() < 1e-3);
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(130.0), Some(20.0)), None);
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(80.0), Some(75.0)), None);
+        st.attrs.remove(&(RefU64::from_two_nums(12345, 600), "GTYP"));
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(80.0), Some(20.0)), None);
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "GTYP"), "INSU".into());
         let entries = vec![
             item(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
             item(2, "TUBE", [200.0, 0.0, 0.0], [300.0, 20.0, 20.0]),

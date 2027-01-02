@@ -15,7 +15,7 @@ pub const RUSTC: &str = env!("AIOS_RUSTC_VERSION");
 /// e3d-model vendor 的 crate 版本（`../vendor/e3d-model/Cargo.toml`，`build.rs` 读出）。
 pub const E3D_MODEL_VERSION: &str = env!("E3D_MODEL_VERSION");
 /// e3d-model vendor 的构建身份（GitHub #73）：`<版本>@g<提交号>`，工作树脏或没有 git 时补源码内容哈希；
-/// vendor 目录找不到时 `unknown`。生成器指纹（`fast_model::generator_identity`）的 `e3d-model:` 槽填的就是它。
+/// vendor 目录找不到时 `unknown`。生成器指纹（`model::generator_identity`）的 `e3d-model:` 槽填的就是它。
 pub const E3D_MODEL_BUILD_ID: &str = env!("E3D_MODEL_BUILD_ID");
 /// e3d-io vendor 的 crate 版本与构建身份，口径同 [`E3D_MODEL_BUILD_ID`]。e3d-model 经它读库、求目录 PML，
 /// 单改它也改几何，所以它是生成器指纹的 `e3d-io:` 段。
@@ -72,7 +72,24 @@ pub struct BuildInfo {
     pub model_storage_rebuild: &'static str,
 }
 
+// 打包工具在不运行目标程序的情况下核对项目类型和构建身份。
+// 只有单一项目特性才能用于明确指定 HD / HH 的部署包。
+#[cfg(all(feature = "project_hd", not(feature = "project_hh")))]
+const PROJECT_MARKER: &str = "aios-project-variant=hd\0";
+#[cfg(all(feature = "project_hh", not(feature = "project_hd")))]
+const PROJECT_MARKER: &str = "aios-project-variant=hh\0";
+#[cfg(any(
+    all(feature = "project_hd", feature = "project_hh"),
+    not(any(feature = "project_hd", feature = "project_hh"))
+))]
+const PROJECT_MARKER: &str = "aios-project-variant=unknown\0";
+
 pub fn current() -> BuildInfo {
+    std::hint::black_box(PROJECT_MARKER);
+    std::hint::black_box(concat!(
+        "aios-package-build=", env!("CARGO_PKG_VERSION"), "/",
+        env!("AIOS_GIT_COMMIT"), "/", env!("AIOS_GIT_DIRTY"), "\0"
+    ));
     BuildInfo {
         product: PRODUCT,
         version: VERSION,

@@ -23,6 +23,6 @@ pub async fn init_schema_on(db: &Surreal<Any>) -> anyhow::Result<()> {
     aios_core::define_ses_index_on(db).await?;
     // gen-model 侧唯一的启动期 DEFINE（init_inst_relate_indices）——与生产同一组
     // 语句（F1 已修 + anc/dbnum 索引，见常量文档）。
-    db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL).await?.check()?;
+    db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
     Ok(())
 }

@@ -858,6 +858,9 @@ pub struct ViolationJson {
 
 #[derive(Debug, Serialize)]
 pub struct RuleResultJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
+    pub pending_reviews: Vec<crate::coverage::PendingReview>,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -880,7 +883,7 @@ pub struct RuleResultJson {
 }
 
 /// `precise=1` 时每条规则的复核统计。
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct PreciseStatsJson {
     /// 规则能否复核（[`precise_refinable`]）；不能复核的规则结果与 AABB 口径相同。
     pub refinable: bool,
@@ -926,4 +929,3 @@ pub struct RuleCheckResponse {
     pub elapsed_ms: u128,
     pub warnings: Vec<String>,
 }
-

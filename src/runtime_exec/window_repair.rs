@@ -244,8 +244,10 @@ pub async fn repair_committed_window(
          IF $wm != {expect_watermark} {{ THROW '纠正提交时水位已变化'; }};\n\
          UPDATE dbnum_watermark:{dbnum} SET applied_sesno = {expect_watermark}, sesno = {expect_watermark};\n\
          {}\n\
+         {}\n\
          COMMIT TRANSACTION;",
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump()
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
+        crate::store_ops::member_epoch::render_room_member_epoch_bump()
     );
     crate::surreal_retry::execute_surreal_checked(&tail, "纠正窗口尾事务")
         .await.context("纠正窗口尾事务失败")?;

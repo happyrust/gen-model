@@ -11,7 +11,7 @@ pub use rs_forward_url::{RS_FORWARD_MAJORS, RS_FORWARD_ROLES, build_rs_forward_u
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RsForwardUser {
-    /// 账号编码（普华 `pb_human.Code` 或 PDMS `USER` 名）。
+    /// 账号编码（布置平台 `pb_human.Code` 或 PDMS `USER` 名）。
     pub code: String,
     /// 中文姓名（无中文名时为空串）。
     pub name: String,

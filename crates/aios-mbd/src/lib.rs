@@ -12,6 +12,7 @@ pub mod config;
 pub mod equipment_query;
 pub mod host;
 pub mod object;
+pub mod preview;
 pub mod support_geometry;
 pub mod support_query;
 

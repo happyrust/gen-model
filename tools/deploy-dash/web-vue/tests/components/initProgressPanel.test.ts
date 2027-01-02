@@ -79,6 +79,44 @@ describe('InitProgressPanel 组件', () => {
     expect(openSpy).toHaveBeenCalledWith({ dbnum: 8000, errorReason: '解析失败', failureId: 'bf-1' });
   });
 
+  it('模型根没生成成的一行不显示查看 Hex——那和库文件字节无关', async () => {
+    const { w, db } = open();
+    db.initJob = {
+      id: 11,
+      kind: 'init',
+      state: 'done',
+      exit_code: 7,
+      message: '部分完成：成功 0 个，跳过异常 1 个',
+      init: {
+        outcome: 'partial',
+        total: 1,
+        succeeded: 0,
+        already_initialized: 0,
+        partial: 0,
+        failed: 1,
+        blocked: 0,
+        skipped_by_user: 0,
+        cancelled: 0,
+        running: 0,
+        queued: 0,
+        pending: 0,
+        entries: [
+          {
+            dbnum: 30511,
+            name: '/JE',
+            state: 'failed',
+            stage: 'model_ingest',
+            task_id: 't-30511',
+            error: '2 根没生成成：24384/7（EQUI）：manifold boolean failed'
+          }
+        ]
+      }
+    };
+    await nextTick();
+    const row = w.find('#init-prog-panel tbody tr');
+    expect(row.text()).toContain('根没生成成');
+    expect(row.find('button.link-btn').exists()).toBe(false);
+  });
   it('运行中停滞时展示告警条与跳过、取消按钮', async () => {
     const { w, db } = open();
     db.initJob = {

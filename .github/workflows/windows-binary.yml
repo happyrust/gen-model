@@ -1,118 +1,291 @@
-name: Windows binary
+name: HH monitor release
 
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'windows 仅 Windows，both 同时验证 Ubuntu 24.04'
+        type: choice
+        options: [windows, both]
+        default: windows
+      delivery:
+        description: 'draft 创建加密草稿，verify 只验证，publish 发布受保护的完整包和升级包'
+        required: true
+        type: choice
+        options: [draft, verify, publish]
+        default: draft
+      version:
+        description: '可选修订号，例如 0.6.1-r2。已有标签按标签名'
+        type: string
+        required: false
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 concurrency:
-  group: windows-binary-${{ github.ref }}
-  cancel-in-progress: true
+  group: hh-monitor-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
 
 env:
-  CARGO_TERM_COLOR: always
+  PLATFORMS: ${{ inputs.platforms || 'windows' }}
   CARGO_INCREMENTAL: "0"
-  # .cargo/config.toml 把 target-dir 指到仓库外（../target）；CI 里收回工作区内，
-  # 缓存与打包路径才能对上。环境变量优先级高于 config 文件。
-  CARGO_TARGET_DIR: target
-  # 代码用了一批 #![feature(...)]，.cargo/config.toml 还带 -Z threads=8：必须 nightly。
-  # 固定到与本地开发一致、已知可编译的版本；要升级只改这一行。
-  RUST_TOOLCHAIN: nightly-2026-08-02
-  PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
-  PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
+  RELEASE_RECIPIENT: ${{ vars.MONITOR_AGE_RECIPIENT }}
+  CARGO_BUILD_JOBS: "2"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_TERM_COLOR: never
+  GIT_TERMINAL_PROMPT: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  DELIVERY: ${{ inputs.delivery || (github.ref_type == 'tag' && 'draft' || 'verify') }}
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 180
+  windows-monitor:
+    outputs:
+      version: ${{ steps.workspace.outputs.version }}
+    runs-on: windows-2025
+    timeout-minutes: 350
+    steps:
+      - name: Isolate release directories on the workspace drive
+        id: workspace
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $workspace = (Resolve-Path $env:GITHUB_WORKSPACE).Path
+          if ($workspace -notmatch '^[D-Z]:\\' -or (Get-Item $workspace).LinkType) { throw 'A non-system workspace is required' }
+          if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($workspace)).AvailableFreeSpace -lt 10GB) {
+            throw 'Insufficient workspace space for the Windows build'
+          }
+          $work = Join-Path $workspace "monitor-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $temp = Join-Path $work 'tmp'
+          New-Item -Path $temp -ItemType Directory | Out-Null
+          $env:TEMP = $env:TMP = $env:TMPDIR = $temp
+          if ([IO.Path]::GetTempPath().TrimEnd('\') -ne $temp) { throw 'Unexpected temp path' }
+          $version = $env:REQUESTED_VERSION
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME }
+          if (!$version) { $version = "ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" }
+          if ($version -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' -or $version.Contains('..') -or $version.EndsWith('.')) { throw 'Invalid release version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          @("MONITOR_VERSION=$version", "MONITOR_WORK=$work", "TEMP=$temp", "TMP=$temp", "TMPDIR=$temp",
+            "CARGO_HOME=$work\cargo", "RUSTUP_HOME=$work\rustup", "npm_config_cache=$work\npm",
+            "XDG_CACHE_HOME=$work\cache", "GH_CONFIG_DIR=$work\gh", "DOTNET_CLI_HOME=$work\home",
+            "PIP_CACHE_DIR=$work\pip", "GH_NO_UPDATE_NOTIFIER=1") >> $env:GITHUB_ENV
 
+      - uses: actions/checkout@v6
+        with:
+          path: gen-model
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install toolchains and verify protoc
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $nightly = python -B gen-model/scripts/stack/ci/build_monitor.py toolchain
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup toolchain install $nightly --profile minimal --no-self-update
+          rustup default $nightly
+          $archive = Join-Path $env:MONITOR_WORK 'protoc.zip'
+          Invoke-WebRequest 'https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082') { throw 'protoc checksum mismatch' }
+          Expand-Archive $archive "$env:MONITOR_WORK\protoc"
+          "PROTOC=$env:MONITOR_WORK\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
+
+      - name: Install age for authorized delivery
+        if: env.DELIVERY != 'verify' || env.PLATFORMS == 'both'
+        run: |
+          if ($env:DELIVERY -ne 'verify' -and $env:RELEASE_RECIPIENT -cnotmatch '^age1[a-z0-9]{58}$') { throw 'Configure MONITOR_AGE_RECIPIENT before release' }
+          $env:GOPATH = "$env:MONITOR_WORK\go"
+          $env:GOCACHE = "$env:MONITOR_WORK\go-build"
+          $env:GOBIN = "$env:MONITOR_WORK\bin"
+          $env:GOTELEMETRY = 'off'
+          go install filippo.io/age/cmd/age@v1.2.1
+          if ($LASTEXITCODE) { throw 'age installation failed' }
+          $env:GOBIN >> $env:GITHUB_PATH
+
+      - name: Fetch pinned runtime files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B gen-model/scripts/stack/ci/prepare_monitor.py --work "$env:MONITOR_WORK" --download
+
+      - name: Fetch vendors, web and HH sources
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if (!$env:GH_PAT) { throw 'Set GH_PAT with read access to private dependencies' }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_PAT"))
+          Write-Output "::add-mask::$auth"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/happyrust/.extraheader'
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $auth"
+          Remove-Item Env:GH_PAT
+          python -B gen-model/scripts/stack/ci/build_monitor.py sources --work "$env:MONITOR_WORK"
+
+      - name: Build, test and pack Windows HH
+        run: python -B gen-model/scripts/stack/ci/build_monitor.py build --work "$env:MONITOR_WORK"
+
+      - name: Start the actual ZIP with PortableBlank and verify all services
+        run: |
+          $env:USERPROFILE = $env:HOME = "$env:MONITOR_WORK\home"
+          $env:APPDATA = "$env:USERPROFILE\AppData\Roaming"
+          $env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"
+          $env:HOMEDRIVE = $env:USERPROFILE.Substring(0,2)
+          $env:HOMEPATH = $env:USERPROFILE.Substring(2)
+          $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
+          & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
+
+      - name: Seal tested Windows files
+        run: python -B gen-model/scripts/stack/ci/publish_monitor.py stage
+      - name: Encrypt cross-platform input for this run only
+        if: env.PLATFORMS == 'both'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B gen-model/scripts/stack/ci/publish_monitor.py send
+      - uses: actions/upload-artifact@v4
+        if: env.PLATFORMS == 'both'
+        with:
+          name: hh-transfer-${{ github.run_attempt }}
+          path: ${{ env.MONITOR_WORK }}/portable.age
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: env.DELIVERY != 'verify'
+        with:
+          name: hh-windows-${{ github.run_attempt }}
+          path: ${{ env.MONITOR_WORK }}/sealed/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  ubuntu-monitor:
+    if: inputs.platforms == 'both'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    env:
+      MONITOR_WORK: ${{ github.workspace }}/linux
+      MONITOR_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || format('ci-{0}-{1}', github.run_id, github.run_attempt) }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install Rust nightly
-        shell: pwsh
-        run: |
-          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
-          rustup default $env:RUST_TOOLCHAIN
-          rustc --version
-          cargo --version
-
-      - name: Download prebuilt protoc
-        shell: pwsh
-        run: |
-          $archive = "$env:RUNNER_TEMP\protoc.zip"
-          $root = "$env:RUNNER_TEMP\protoc"
-          Invoke-WebRequest $env:PROTOC_ARCHIVE_URL -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $env:PROTOC_ARCHIVE_SHA256) {
-            throw 'protoc archive checksum mismatch'
-          }
-          Expand-Archive $archive $root
-          "PROTOC=$root\bin\protoc.exe" >> $env:GITHUB_ENV
-
-      # 键按 Cargo.lock 哈希定、不带 run_id（GitHub #79）：cache 与 artifact 共用账户额度，带 run_id 时
-      # 每跑一次就永久多存一份、互不淘汰。失败轮靠 restore-keys 的前缀回退续跑。
-      - name: Restore cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@v4
         with:
-          path: |
-            ~\.cargo\registry
-            ~\.cargo\git
-            target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-release-
-
-      - name: Build release binary
-        run: >-
-          cargo build --release --locked -p aios-server --bin aios-database
-          --no-default-features
-          --features project_hd,http_api
-
-      # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存。
-      - name: Save cargo cache
-        if: always() && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~\.cargo\registry
-            ~\.cargo\git
-            target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
-
-      - name: Package binary
-        shell: pwsh
+          path: gen-model
+          persist-credentials: false
+      - name: Generate ephemeral recipient
         run: |
-          $out = "dist/aios-database-windows-x64"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item target/release/aios-database.exe $out
-          @"
-          commit=$env:GITHUB_SHA
-          ref=$env:GITHUB_REF
-          built_at=$([DateTime]::UtcNow.ToString('O'))
-          target=x86_64-pc-windows-msvc
-          "@ | Set-Content "$out/BUILD.txt" -Encoding utf8
-
-      - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          umask 077
+          mkdir -p "$MONITOR_WORK/bin"
+          export GOBIN="$MONITOR_WORK/bin"
+          go install filippo.io/age/cmd/age@v1.2.1 filippo.io/age/cmd/age-keygen@v1.2.1
+          "$GOBIN/age-keygen" -o "$MONITOR_WORK/identity"
+          "$GOBIN/age-keygen" -y "$MONITOR_WORK/identity" > "$MONITOR_WORK/key.txt"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - uses: actions/upload-artifact@v4
         with:
-          name: aios-database-windows-x64
-          path: dist/aios-database-windows-x64
+          name: hh-recipient-${{ github.run_attempt }}
+          path: ${{ env.MONITOR_WORK }}/key.txt
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
+      - name: Install Linux build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y pkg-config libssl-dev unzip iproute2
+          curl -fsSL --retry 3 https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip -o "$MONITOR_WORK/protoc.zip"
+          echo "6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7  $MONITOR_WORK/protoc.zip" | sha256sum -c -
+          unzip -q "$MONITOR_WORK/protoc.zip" -d "$MONITOR_WORK/protoc"
+          echo "PROTOC=$MONITOR_WORK/protoc/bin/protoc" >> "$GITHUB_ENV"
+          nightly=$(python3 -B gen-model/scripts/stack/ci/build_monitor.py toolchain)
+          rustup toolchain install stable "$nightly" --profile minimal --no-self-update
+          rustup default "$nightly"
+      - name: Verify pinned Linux runtime and run shell tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B gen-model/scripts/stack/ci/build_linux_monitor.py runtime --work "$MONITOR_WORK"
+      - name: Fetch pinned HH sources
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_PAT"
+          auth=$(printf 'x-access-token:%s' "$GH_PAT" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/happyrust/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          unset GH_PAT
+          python3 -B gen-model/scripts/stack/ci/build_monitor.py sources --work "$MONITOR_WORK"
+      - name: Compile Linux HH backend, data service and monitor
+        run: python3 -B gen-model/scripts/stack/ci/build_linux_monitor.py build --work "$MONITOR_WORK"
+      - name: Receive Windows input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B gen-model/scripts/stack/ci/publish_monitor.py receive
+      - name: Assemble and start extracted Ubuntu archive
+        run: |
+          python3 -B gen-model/scripts/stack/ci/build_linux_monitor.py assemble --work "$MONITOR_WORK"
+          python3 -B gen-model/scripts/stack/ci/publish_monitor.py stage --linux
+      - uses: actions/upload-artifact@v4
+        if: env.DELIVERY != 'verify'
+        with:
+          name: hh-ubuntu-${{ github.run_attempt }}
+          path: ${{ env.MONITOR_WORK }}/sealed/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Remove transfer identity
+        if: always()
+        run: rm -f -- "$MONITOR_WORK/identity" "$MONITOR_WORK/windows.zip"
 
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+  release:
+    needs: [windows-monitor, ubuntu-monitor]
+    if: >-
+      always() && !cancelled() && needs.windows-monitor.result == 'success' &&
+      (needs.ubuntu-monitor.result == 'success' || (inputs.platforms != 'both' && needs.ubuntu-monitor.result == 'skipped')) &&
+      (inputs.delivery == 'draft' || inputs.delivery == 'publish' || github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      MONITOR_WORK: ${{ github.workspace }}/delivery
+      MONITOR_VERSION: ${{ needs.windows-monitor.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: gen-model
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hh-windows-${{ github.run_attempt }}
+          path: delivery/windows
+      - uses: actions/download-artifact@v4
+        if: env.PLATFORMS == 'both'
+        with:
+          name: hh-ubuntu-${{ github.run_attempt }}
+          path: delivery/ubuntu
+      - name: Verify inputs and create one release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Compress-Archive dist/aios-database-windows-x64 `
-            "dist/aios-database-windows-x64-$env:GITHUB_REF_NAME.zip"
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/aios-database-windows-x64-$env:GITHUB_REF_NAME.zip" `
-            --generate-notes --verify-tag
+          git init -q rs-server
+          git -C rs-server remote add origin "$(python3 -B gen-model/scripts/stack/ci/build_monitor.py rs-url)"
+          python3 -B gen-model/scripts/stack/ci/publish_monitor.py publish

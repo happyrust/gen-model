@@ -410,10 +410,18 @@ impl RuleCheckStore {
             .bind(("project", proj.to_string()))
             .await.context("select active rule_check_packs")?.check().context("check select active rule_check_packs")?;
         let rows: Vec<RulePackRecord> = resp.take(0).context("decode active RulePackRecord")?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| RulePackRecord::builtin_default(proj)))
+        if let Some(pack) = rows.into_iter().next() {
+            anyhow::ensure!(
+                compute_rule_pack_checksum(&pack.overrides) == pack.checksum,
+                "当前规则包校验和异常"
+            );
+            return Ok(pack);
+        }
+        anyhow::ensure!(
+            latest_revision_number_on(db, proj).await? == 0,
+            "项目存在规则包历史，但无生效版本"
+        );
+        Ok(RulePackRecord::builtin_default(proj))
     }
 
     pub async fn list_rule_pack_revisions(
@@ -520,6 +528,36 @@ mod tests {
         let store = RuleCheckStore::new(db);
         store.apply_schema().await.unwrap();
         store
+    }
+
+    #[tokio::test]
+    async fn inactive_or_corrupt_pack_does_not_become_builtin_default() {
+        let store = fresh_mem_store("corrupt_pack").await;
+        assert_eq!(store.get_active_rule_pack("AMS").await.unwrap().revision, 0);
+        let mut pack = RulePackRecord::builtin_default("AMS");
+        pack.revision = 1;
+        pack.active = false;
+        store
+            .conn()
+            .await
+            .unwrap()
+            .query("CREATE rule_check_packs:bad CONTENT $pack;")
+            .bind(("pack", pack))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(store.get_active_rule_pack("AMS").await.is_err());
+        store
+            .conn()
+            .await
+            .unwrap()
+            .query("UPDATE rule_check_packs:bad SET active=true,checksum='bad';")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(store.get_active_rule_pack("AMS").await.is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::runtime_exec::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHU
 use crate::model_domain::increment_tail::render_finalize_tail;
 use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::runtime_exec::table_parity::{
-    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
+    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, member_epoch, snapshot_data_tables,
 };
 use aios_increment::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
 
@@ -1135,6 +1135,8 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                     data: None,
                     target_time: None,
                     model: Some(aios_increment::task_end::TaskModelOutcome {
+                        whole_library: false,
+                        catalogue_observations: Default::default(),
                         all_roots_ok: true,
                         dead_roots: 0,
                         catalogue_sessions: None,
@@ -1369,8 +1371,10 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         run_steps(&db, &model_only[..killed_after]).await;
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
 
+        let before_rollback = member_epoch(&db).await;
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ModelOnly)
             .await.expect("rollback");
+        assert!(member_epoch(&db).await > before_rollback, "{context}: 回退必须作废房间归属缓存");
         assert!(!report.wiped, "{context}");
         assert_eq!(
             watermark_pair(&db).await,
@@ -1401,6 +1405,109 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         .await.expect("re-mark writing");
         run_steps(&db, &model_only).await;
         assert_converged(&db, &expected, BASE_SESNO, WriteIntent::ModelOnly, &context).await;
+    }
+}
+
+/// ADR-073 D3 的启动扫描、入队、冻结、清库和重新初始化。与辅助函数测试不同，
+/// 这里没有人为选取回退水位，也没有用局部回滚替代生产清库。
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_recovers_interrupted_writes_by_reinitializing_only_the_affected_dbnum() {
+    use crate::runtime_exec::{
+        batch_worker::write_marker_window,
+        fast_delete::wipe_dbnum_for_reinit_on,
+        increment_host::{BatchIntent, IncrementHost},
+        startup_reconcile::schedule_unfinished_writes_on,
+    };
+    use aios_increment::discovery::{reinit_wipe_decision, ReinitWipeDecision};
+    use aios_increment::write_state::{load_on, mark_writing_on, writing_states_on};
+
+    async fn add_control(db: &Surreal<Any>) {
+        db.query(format!(
+            "UPSERT dbnum_watermark:{DBNUM} SET dbnum={DBNUM}, owner_project='P', db_type='DESI',
+                file_name='db7981', file_path='P/db7981', file_size=1, file_latest_sesno={END_SESNO};
+             UPSERT dbnum_watermark:7982 SET dbnum=7982, applied_sesno=88, model_sesno=87;
+             UPSERT dbnum_write_state:7982 SET dbnum=7982, status='finished', intent='apply_window',
+                start_sesno=87, end_sesno=88;
+             UPSERT pe:24366_1 SET dbnum=7982, noun='EQUI', sesno=88;"
+        )).await.unwrap().check().unwrap();
+    }
+    let f = fixture();
+    let baseline = initialization_steps(&f);
+    let clean = fresh_mem_db("replay_parity", "clean_reinit").await.unwrap();
+    init_schema_on(&clean).await.unwrap();
+    add_control(&clean).await;
+    mark_writing_on(&clean, DBNUM, 0, END_SESNO, WriteIntent::Initialize).await.unwrap();
+    run_steps(&clean, &baseline).await;
+    let expected = snapshot_data_tables(&clean).await.unwrap();
+    let original = apply_window_steps(&f);
+    let data_end = original.iter().position(|s| matches!(s, Step::DataTail { .. })).unwrap() + 1;
+    for (intent, after) in [
+        (WriteIntent::ApplyWindow, 0),
+        (WriteIntent::ApplyWindow, 1),
+        (WriteIntent::ApplyWindow, data_end),
+        (WriteIntent::ApplyWindow, original.len() - 1),
+        (WriteIntent::ModelOnly, data_end + 1),
+        (WriteIntent::ModelOnly, original.len() - 1),
+        (WriteIntent::RoomOnly, original.len() - 1),
+        (WriteIntent::Initialize, 1),
+        (WriteIntent::Reinitialize, baseline.len() - 1),
+    ] {
+        let context = format!("restart_{}_{after}", intent.as_str());
+        let db = if matches!(intent, WriteIntent::Initialize | WriteIntent::Reinitialize) {
+            let db = fresh_mem_db("replay_parity", &context).await.unwrap();
+            init_schema_on(&db).await.unwrap();
+            mark_writing_on(&db, DBNUM, 0, END_SESNO, intent).await.unwrap();
+            run_steps(&db, &baseline[..after]).await;
+            db
+        } else {
+            let db = seeded_db(&context).await;
+            if intent == WriteIntent::ApplyWindow {
+                run_steps(&db, &original[..after]).await;
+            } else {
+                run_steps(&db, &original[..data_end]).await;
+                mark_writing_on(&db, DBNUM, BASE_SESNO, END_SESNO, intent).await.unwrap();
+                run_steps(&db, &original[data_end..after]).await;
+            }
+            db
+        };
+        add_control(&db).await;
+        let host = IncrementHost::for_tests();
+        let lines = schedule_unfinished_writes_on(&db, &host).await;
+        let mut job = host.freeze_next().unwrap_or_else(|| panic!("{context}: {lines:?}"));
+        assert_eq!((job.dbnum, job.intent), (DBNUM, BatchIntent::Reinitialize), "{context}");
+        assert_eq!(job.reinit_cause, Some(aios_increment::ReinitCause::InterruptedWrite));
+        assert_eq!(job.end_sesno, END_SESNO);
+        let marker = load_on(&db, DBNUM).await.unwrap().unwrap();
+        assert!(marker.is_writing() && marker.intent == intent);
+        job.verify_write_state(Some(&marker));
+        let (write_intent, start) = write_marker_window(&job);
+        assert_eq!((write_intent, start), (WriteIntent::Reinitialize, 0));
+        mark_writing_on(&db, DBNUM, start, job.end_sesno, write_intent).await.unwrap();
+        assert_eq!(
+            reinit_wipe_decision(job.reinit_cause, None, false),
+            ReinitWipeDecision::Wipe("上次写入未完成".into())
+        );
+        // 首次初始化中断时，首笔版本递增可能尚未提交。清库之后仍严格校验单行和递增。
+        let before = if db.query("SELECT VALUE 1 FROM room_member_epoch LIMIT 1").await.unwrap()
+            .check().unwrap().take::<Vec<serde_json::Value>>(0).unwrap().is_empty() {
+            0
+        } else {
+            member_epoch(&db).await
+        };
+        wipe_dbnum_for_reinit_on(&db, job.dbnum).await.unwrap();
+        assert!(member_epoch(&db).await > before, "{context}");
+        assert_eq!(watermark(&db).await, Some(0), "{context}");
+        assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
+        // 与 baseline_ingest 一致，清库后由初始化写入者接管标记。
+        mark_writing_on(&db, DBNUM, 0, END_SESNO, WriteIntent::Initialize).await.unwrap();
+        run_steps(&db, &baseline).await;
+        host.finish(DBNUM);
+        assert_converged(&db, &expected, 0, WriteIntent::Initialize, &context).await;
+        assert!(writing_states_on(&db).await.unwrap().is_empty());
+        assert!(schedule_unfinished_writes_on(&db, &host).await.is_empty());
+        assert!(host.snapshot().is_empty());
+        assert_eq!(ids(&db, "SELECT VALUE <string>model_sesno FROM dbnum_watermark:7982;".into()).await, ["87"]);
+        assert_eq!(load_on(&db, 7982).await.unwrap().unwrap().status, "finished");
     }
 }
 
@@ -1574,6 +1681,8 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         data: None,
         target_time: None,
         model: Some(aios_increment::task_end::TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,

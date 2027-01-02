@@ -8,7 +8,7 @@ use aios_core::options::DbOption;
 use aios_e3d_record::db_generation::{TargetedRefresh, record_targeted_refresh};
 
 use crate::e3d_direct::mdb_route_directory::{MdbRouteDirectory, RouteRefresh};
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
 use crate::model_domain::generation_root::refno_from_e3d;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 
@@ -83,7 +83,7 @@ async fn targeted_model_refresh(manager: &Arc<AiosDBManager>, change: &RouteRefr
         record_targeted_refresh(refresh);
         return;
     }
-    if !crate::fast_model::model_source::is_element_db(&change.db_type) {
+    if !crate::model::source::is_element_db(&change.db_type) {
         refresh.outcome = "catalogue_change_recorded_only".to_string();
         diagnostic.finish(&refresh.outcome);
         record_targeted_refresh(refresh);

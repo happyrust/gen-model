@@ -570,7 +570,7 @@ pub fn boot_start_script(xml: &str, user: &str, store_password: bool, shortcut: 
 }
 
 /// `powershell.exe -EncodedCommand` 要的写法：UTF-16LE 再 base64。
-fn encoded_command(script: &str) -> String {
+pub(crate) fn encoded_command(script: &str) -> String {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     crate::svc_upgrade::encode_base64(&utf16)
 }
@@ -804,8 +804,29 @@ pub fn install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: boo
     }
 }
 
+// 在最终执行（包括 UAC 提权后）再次核对同名任务，拒绝覆盖其它安装。
+fn guard_task(root:&Path)->String{
+    format!(r#"$ErrorActionPreference='Stop'
+$expected=[IO.Path]::GetFullPath({}).TrimEnd('\')
+$s=New-Object -ComObject Schedule.Service
+$s.Connect()
+$old=$null
+try {{$old=$s.GetFolder('\').GetTask({})}} catch {{
+ $e=$_.Exception
+ while($e.InnerException){{$e=$e.InnerException}}
+ if ($e.HResult -ne -2147024894){{throw}}
+}}
+if ($old){{
+ $a=$old.Definition.Actions.Item(1)
+ if ($old.Definition.Actions.Count -ne 1 -or !$a.WorkingDirectory -or [IO.Path]::GetFullPath($a.WorkingDirectory).TrimEnd('\') -ne $expected -or [IO.Path]::GetFileName($a.Path) -notin 'deploy-dash.exe','deploy-dash-agent.exe' -or $a.Arguments -notmatch '^--agent\s+--root\s+(?:"([^"]+)"|(\S+))(?:\s+--listen\s+\S+)?(?:\s+--quiet-if-running)?$' -or [IO.Path]::GetFullPath(($Matches[1]+$Matches[2])).TrimEnd('\') -ne $expected){{throw '同名任务属于另一安装或无法核对，拒绝修改'}}
+}}
+"#,ps_quote(&root.display().to_string()),ps_quote(TASK_NAME))
+}
+
 pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_explicit: bool, user: &str) -> Outcome {
-    let script = autostart_script(&task_xml(TaskKind::Logon, user, program, &task_args(cfg, listen_explicit), &cfg.root));
+    let task=crate::boot::inspect(&cfg.root, program);
+    if !task.can_register(){return Outcome::Failed("请先核对同名任务与快捷方式的归属".into())}
+    let script = guard_task(&cfg.root)+&autostart_script(&task_xml(TaskKind::Logon, user, program, &task_args(cfg, listen_explicit), &cfg.root));
     let reason = match windows_powershell_command(&script).output() {
         Ok(o) => match autostart_result(o.status.code(), &token::decode_console(&o.stdout), &token::decode_console(&o.stderr)) {
             Ok(outcome) => return outcome,
@@ -813,6 +834,9 @@ pub fn execute_install_autostart(cfg: &AgentConfig, program: &Path, listen_expli
         },
         Err(e) => format!("起不了 PowerShell：{e}"),
     };
+    if !crate::boot::inspect(&cfg.root,program).can_register() {
+        return Outcome::Failed("任务归属不明确，未创建快捷方式".into());
+    }
     let shortcut = execute_powershell(&startup_shortcut_script(program, &agent_args(cfg, listen_explicit), &cfg.root));
     shortcut_fallback(&reason, shortcut, script)
 }
@@ -846,12 +870,32 @@ pub fn uninstall_autostart(apply: bool) -> i32 {
         return print_or_apply(apply, linux_uninstall_autostart_preview, execute_linux_uninstall_autostart);
     }
     #[cfg(windows)]
-    print_or_apply(apply, uninstall_autostart_preview, execute_uninstall_autostart)
+    {
+        let Ok(exe) = std::env::current_exe() else {return 1};
+        let Some(root) = exe.parent() else {return 1};
+        uninstall_for_root(root,&exe,apply)
+    }
 }
 
-/// 真去卸自启：先不提权删；任务计划拒绝访问（开机型是提权建的）就提权再删一次。
-pub fn execute_uninstall_autostart() -> Outcome {
-    let script = uninstall_autostart_script();
+/// 按原安装根核对，禁止卸掉另一套安装的任务。
+pub fn uninstall_for_root(root:&Path,exe:&Path,apply:bool)->i32{
+    if !cfg!(windows){return uninstall_autostart(apply)}
+    let guard=guard_task(root);
+    if !apply{println!("{}\\n{}",guard,uninstall_autostart_preview());return 0}
+    let task=crate::boot::inspect(root,exe);
+    if !task.can_register(){println!("无法确认任务或快捷方式归属，请在原安装根核对后操作");return 1}
+    let rc=print_or_apply(true,String::new,||remove_for_root(&guard));
+    if rc==0 {
+        let path=crate::boot::gui(root,"boot-install.json");
+        if let Err(e)=std::fs::remove_file(path) {
+            if e.kind()!=std::io::ErrorKind::NotFound {println!("任务已删除，但清理本地策略失败：{e}");return 1}
+        }
+    }
+    rc
+}
+
+fn remove_for_root(guard:&str) -> Outcome {
+    let script = guard.to_string()+&uninstall_autostart_script();
     let o = match windows_powershell_command(&script).output() {
         Ok(o) => o,
         Err(e) => return Outcome::Manual { reason: format!("起不了 PowerShell：{e}"), command: script },
@@ -860,7 +904,7 @@ pub fn execute_uninstall_autostart() -> Outcome {
     match o.status.code() {
         Some(0) => Outcome::Done(said),
         Some(TASK_NEEDS_ELEVATION) => {
-            let elevated = unregister_task_script();
+            let elevated = guard.to_string()+&unregister_task_script();
             match run_elevated(REMOVING_TASK, &elevated) {
                 Ok((code, lines, launcher_out)) => elevated_uninstall_outcome(code, &said, &lines, &launcher_out, &elevated),
                 Err(e) => elevated_uninstall_outcome(None, &said, &format!("起不了 PowerShell：{e}"), "", &elevated),
@@ -898,6 +942,11 @@ fn elevated_uninstall_outcome(code: Option<i32>, already: &str, lines: &str, lau
 
 /// `install-boot-start` 子命令：缺省打印，`apply` 时执行。退出码同上。账户名、启动文件夹在这里（提权之前）取。
 pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bool, store_password: bool, apply: bool) -> i32 {
+    #[cfg(windows)]
+    if apply && !crate::boot::inspect(&cfg.root,program).can_register() {
+        println!("原任务或登录快捷方式的归属无法确认，未更改自启动");
+        return 1;
+    }
     let user = crate::sys::current_user().unwrap_or_else(|| if cfg!(windows) { String::new() } else { "root".into() });
     if user.is_empty() {
         println!("取不到当前账户名，开机自启没法装");
@@ -920,7 +969,7 @@ pub fn install_boot_start(cfg: &AgentConfig, program: &Path, listen_explicit: bo
         let stack_toml = std::fs::read_to_string(cfg.stack_toml_path()).ok();
         let warnings = boot_path_warnings(&cfg.root, stack_toml.as_deref(), &crate::sys::is_network_drive);
         let xml = task_xml(TaskKind::Boot { store_password }, &user, program, &task_args(cfg, listen_explicit), &cfg.root);
-        let script = boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
+        let script = guard_task(&cfg.root)+&boot_start_script(&xml, &user, store_password, startup_shortcut().as_deref());
         print_or_apply(
             apply,
             || install_boot_start_preview(&script, &user, store_password, &warnings),

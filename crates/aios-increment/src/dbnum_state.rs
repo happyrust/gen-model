@@ -16,6 +16,8 @@ DEFINE TABLE IF NOT EXISTS dbnum_watermark SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS dbnum_write_state SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS idx_inst_info_dbnum ON inst_info FIELDS dbnum;
 DEFINE TABLE IF NOT EXISTS queue_control SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS room_refresh_debt SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS model_rebuild_request SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS model_scope_regen SCHEMALESS;
 "#;
 
@@ -25,7 +27,7 @@ pub const CURRENT_DATABASE_WATERMARKS: &str = "SELECT dbnum, math::max(sesno) AS
 pub const MODEL_WATERMARK_COLUMNS: &str = "model_sesno, model_sesno_time, \
      IF model_settled_at != NONE THEN type::string(model_settled_at) ELSE NONE END AS model_settled_at, \
      model_lazy_roots, \
-     model_dead_roots, model_roots_observed_at, model_catalogue_sessions, model_room_generation, \
+     model_dead_roots, model_roots_observed_at, model_catalogue_sessions, model_catalogue_observations, model_room_generation, \
      model_room_stray_generations";
 
 pub const SEED_MARKER: &str = "queue_control:watermark_seed";
@@ -76,6 +78,8 @@ pub struct DbnumState {
     pub model_roots_observed_at: Option<i32>,
     #[serde(default)]
     pub model_catalogue_sessions: Vec<CatalogueStampRow>,
+    #[serde(default)]
+    pub model_catalogue_observations: Vec<CatalogueStampRow>,
     #[serde(default)]
     pub model_room_generation: Option<String>,
     #[serde(default)]
@@ -155,6 +159,8 @@ pub struct StateRow {
     pub model_roots_observed_at: Option<i32>,
     #[serde(default)]
     pub model_catalogue_sessions: Option<Vec<CatalogueStampRow>>,
+    #[serde(default)]
+    pub model_catalogue_observations: Option<Vec<CatalogueStampRow>>,
     #[serde(default)]
     pub model_room_generation: Option<String>,
     #[serde(default)]
@@ -368,6 +374,7 @@ pub fn state_of(dbnum: u32, row: StateRow, in_flight: bool) -> DbnumState {
         model_dead_roots: row.model_dead_roots,
         model_roots_observed_at: row.model_roots_observed_at,
         model_catalogue_sessions: row.model_catalogue_sessions.unwrap_or_default(),
+        model_catalogue_observations: row.model_catalogue_observations.unwrap_or_default(),
         model_room_generation: row.model_room_generation,
         model_room_stray_generations: row.model_room_stray_generations.unwrap_or_default(),
         initialized: effective.is_some(),
@@ -427,6 +434,15 @@ pub fn check_file_against_state(
             new_path: observed_path.to_string(),
         });
     }
+    // 换库类型是身份冲突，即使新文件会话号较小，也不能按回退清库。
+    if let Some(stored_db_type) = stored_db_type
+        && stored_db_type != observed_db_type
+    {
+        return Some(FileAnomaly::TypeChanged {
+            stored_db_type: stored_db_type.to_string(),
+            observed_db_type: observed_db_type.to_string(),
+        });
+    }
     if observed_file_latest_sesno < applied_sesno {
         return Some(FileAnomaly::Rollback {
             file_latest_sesno: observed_file_latest_sesno,
@@ -435,19 +451,13 @@ pub fn check_file_against_state(
             applied_sesno_time: None,
         });
     }
-    if let (Some(stored_path), Some(stored_db_type)) = (stored_path, stored_db_type) {
-        if stored_db_type != observed_db_type {
-            return Some(FileAnomaly::TypeChanged {
-                stored_db_type: stored_db_type.to_string(),
-                observed_db_type: observed_db_type.to_string(),
-            });
-        }
-        if stored_db_type == observed_db_type && stored_path != observed_path {
-            return Some(FileAnomaly::PathMigrated {
-                old_path: stored_path.to_string(),
-                new_path: observed_path.to_string(),
-            });
-        }
+    if let (Some(stored_path), Some(_)) = (stored_path, stored_db_type)
+        && stored_path != observed_path
+    {
+        return Some(FileAnomaly::PathMigrated {
+            old_path: stored_path.to_string(),
+            new_path: observed_path.to_string(),
+        });
     }
     None
 }
@@ -1509,6 +1519,16 @@ mod tests {
             check(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001", 80),
             name_changed(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001")
         );
+    }
+
+    #[test]
+    fn a_type_change_blocks_even_when_the_new_file_rolled_back() {
+        for path in [Some("/p/db8000"), None] {
+            let anomaly = check_file_against_state(
+                Some("DESI"), path, 731, "CATA", "/p/db8000", 726,
+            );
+            assert!(matches!(anomaly, Some(FileAnomaly::TypeChanged { .. })), "{anomaly:?}");
+        }
     }
 
     #[test]

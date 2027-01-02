@@ -12,14 +12,14 @@ import { defineStore } from 'pinia';
 import { markRaw, ref } from 'vue';
 import { sleep } from '../domain/core.js';
 import {
-  collabAllGroups, collabApiBase, collabBroadcastSteps, collabBrokerBase, collabBuildGroup, collabCandidates, collabClassifyBackend,
-  collabCodeKey, collabCoverRequest, collabDeadItems, collabDissolveMatch, collabDissolveSteps, collabDraftMember,
+  collabAllGroups, collabApiBase, collabBroadcastSteps, collabBrokerBase, collabGroupSig, collabCandidates, collabClassifyBackend,
+  collabCodeKey, collabDeadItems, collabDissolveMatch, collabDissolveSteps, collabDraftMember,
   collabEntryVisible, collabErrMessage, collabFillHosts, collabFirewallText, collabGenerateSecrets, collabGroupIdConflict,
   collabGroupOf, collabIdOk, collabIntendGroupId, collabMakeDraft, collabMemberBlock, collabMemberByKey, collabMemberKey,
   collabOpLabel, collabOpenBucket, collabPlanFromDraft, collabPollDue, collabPrecheck, collabProjectByKey, collabRemoveSteps,
   collabRetryPlan, collabRunDeploy, collabRunSteps, collabSameMember, collabSelectedEdge, collabServerCapsOf,
   collabServerNameOf, collabSiteArg, collabStatusEntries, collabStatusPlan, collabSummaryText, collabUnwrap, collabUsername,
-  collabWithoutMember, convergence, planSteps, validateCollabPlan
+  convergence, validateCollabPlan
 } from '../domain/collabPlan.js';
 import { EVENTS_CAP, HISTORY_LIMIT, eventsMissing, eventsPath, inboxPath, mergeAfter, opOutcome } from '../domain/collabHistory';
 import { liveEvents, liveMerge, livePollMs } from '../domain/collabLive.js';
@@ -91,8 +91,6 @@ export interface CollabState {
   guideStep: number;
   /** 中继那一块「组标识撞了」的提示（旧的 collabPatchBrokerMsg 直接改元素） */
   brokerMsg: string;
-  /** 「选成员」那一栏被修补过几次（旧的 collabPatchMembersMeta）：视图拿它和外壳画出来时的值比，决定页脚还是不是画那一刻的样子 */
-  membersMetaSeq: number;
   op: CollabOp;
   /** 打开着的某一成员的同步记录（事件 / 收件箱）；没打开是 null */
   history: Loose;
@@ -155,18 +153,16 @@ export const useCollabStore = defineStore('collab', () => {
     precheckRows: null, result: null, live: '', groupKey: '', snap: null, doctor: null, viewMode: storedView(), memberOpen: '',
     topoSel: '', topoCache: null, opKind: '', opMember: '', opened: false, converge: null, booted: false, statusInFlight: false,
     refreshSeq: 0, livePaused: false, liveOnlyActive: false, liveState: null, liveEvents: [], guideOpen: null, guideStep: 0,
-    brokerMsg: '', membersMetaSeq: 0, op: emptyOp(), history: null, opResult: null
+    brokerMsg: '', op: emptyOp(), history: null, opResult: null
   });
   let secrets: Loose = null;
+  let liveRequest = 0;
   let replayTimers: ReturnType<typeof setTimeout>[] = [];
   /** 重画的次数：视图读状态时依赖它 */
   const paint = ref(0);
-  /** 重画那一刻的样子。旧实现刷新列表时先重画、再放下「忙」，「刷新」按钮一直灰到下一次重画；视图读这里的就和它一样 */
-  const painted = markRaw({ fleetBusy: false });
   /** 顶栏「异地协同」页签显不显示（旧的 setHidden('tab-collab', …)） */
   const tabVisible = ref(false);
   function render(): void {
-    painted.fleetBusy = s.fleetBusy;
     paint.value += 1;
   }
 
@@ -179,6 +175,8 @@ export const useCollabStore = defineStore('collab', () => {
     setOpForm: (v) => { opMem = { ...opMem, ...v }; }
   };
   let dom: CollabDom = noDom;
+  let confirmedPlan: Loose = null;
+  let retryOperation: (() => Promise<void>) | null = null;
   function bindCollabDom(io: CollabDom | null): void {
     dom = io || noDom;
   }
@@ -237,7 +235,7 @@ export const useCollabStore = defineStore('collab', () => {
     const gid = dom.groupId();
     if (gid != null && s.draft.mode !== 'add') s.draft.group_id = gid.trim();
     const port = dom.port();
-    if (port != null) s.draft.brokerPort = Number(port) || 1883;
+    if (port != null) s.draft.brokerPort = Number(port);
   }
   // 旧的 collabReadAssignDom()
   function readAssignDom(): void {
@@ -247,7 +245,7 @@ export const useCollabStore = defineStore('collab', () => {
       if (!m) return;
       const f = el.field;
       if (f === 'location') m.location = el.value.trim();
-      else if (f === 'broker-host') { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
+      else if (f === 'broker-host' && m.broker_host !== el.value.trim()) { m.broker_host = el.value.trim(); m.broker_host_edited = true; }
       else if (f === 'advertise') { m.advertise_base = el.value.trim(); m.advertise_edited = true; }
     });
     dom.assignDbs().forEach((box) => {
@@ -256,17 +254,16 @@ export const useCollabStore = defineStore('collab', () => {
       m.location_dbs = box.nums;
     });
   }
-  // 旧的 collabPatchMembersMeta()：只修补「选成员」那一栏的已勾徽标、页脚里的 Broker 主机和中继单选的高亮，外壳其余部分不动
-  function patchMembersMeta(): void {
-    s.membersMetaSeq += 1;
-    render();
+  function portIssue(): string {
+    const port = s.draft.brokerPort;
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? '' : '端口要在 1 到 65535';
   }
   // 旧的 collabPatchBrokerMsg()：组标识或端口改了，重算「组标识撞了」的提示
   function patchBrokerMsg(): void {
     if (!s.draft) return;
     readBrokerDom();
     const conflict = collabGroupIdConflict(collabIntendGroupId(s.draft), s.draft.project_code, collabAllGroups(s.projects));
-    s.brokerMsg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : '';
+    s.brokerMsg = conflict.conflict ? '组标识和工程「' + conflict.project_code + '」的组撞了' : portIssue();
     render();
   }
 
@@ -288,7 +285,7 @@ export const useCollabStore = defineStore('collab', () => {
     return list;
   }
   // 旧的 collabProbeSite(server, row, stale)
-  async function probeSite(server: Loose, row: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeSite(server: Loose, row: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base;
     const token = fleet.getTokenForBase(base);
     const isDefault = !!(row && row.is_default);
@@ -312,7 +309,7 @@ export const useCollabStore = defineStore('collab', () => {
     if (stale()) return null;
     let backend = 'unknown';
     let status: Loose = null;
-    try {
+    if (!skipStatus) try {
       const res = await oldApi('/v1/collab/status', opt, base, token);
       status = collabUnwrap(res);
       backend = 'up';
@@ -321,28 +318,43 @@ export const useCollabStore = defineStore('collab', () => {
     }
     if (stale()) return null;
     let configGroupId = '';
+    let config: Loose = null;
+    let writeGuard: Loose = null;
+    let managementIssue = '没有读到协同配置，请刷新后重试';
     try {
       const res = await oldApi('/v1/collab/config', opt, base, token);
       const cfg = collabUnwrap(res);
       const c = cfg && cfg.config ? cfg.config : null;
+      config = c;
+      writeGuard = cfg.write_guard;
+      managementIssue = !server.caps.includes('collab.management.v1') ? '请升级站点代理'
+        : cfg.parse_error ? '协同配置解析失败'
+        : !writeGuard || writeGuard.protocol !== 1 ? '请升级协同后端或核对运行配置'
+        : cfg.backend_project_code !== writeGuard.project_code || collabCodeKey(cfg.backend_project_code) !== collabCodeKey(code) ? '工程代号不匹配'
+        : res.site && siteName && res.site !== siteName ? '站点标识不匹配' : '';
+      if (res.site) siteName = res.site;
+      if (skipStatus) backend = cfg?.parse_error ? 'unknown' : 'up';
       if (c && c.group_id) configGroupId = String(c.group_id);
     } catch (_) { /* 没有协同配置就是没进组 */ }
     let group: Loose = null;
     let parseError = false;
     try {
       const res = await oldApi('/v1/collab/group', opt, base, token);
-      if (res && res.parse_error) parseError = true;
+      const data = collabUnwrap(res);
+      parseError = !!data.parse_error || !Object.hasOwn(data, 'group') || !!(res.site && res.site !== siteName);
       group = collabGroupOf(res);
-    } catch (_) { /* 没有组定义 */ }
+    } catch (_) { parseError = true; }
+    if (parseError) managementIssue = '无法核实组定义';
+    if (row.read_only) managementIssue = '站点为只读';
     if (stale()) return null;
     return {
       name: siteName, site: siteName, is_default: isDefault, siteKey: siteArg, code: code, state: (row && row.state) || '',
       ports: { backend: backendPort }, backend: backend, backendPort: backendPort,
-      configGroupId: configGroupId, group: group, parseError: parseError, status: status
+      config, writeGuard, managementIssue, configGroupId: configGroupId, group: group, parseError: parseError, status: status
     };
   }
   // 旧的 collabProbeServer(server, stale)
-  async function probeServer(server: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeServer(server: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base || '';
     const token = fleet.getTokenForBase(base);
     const quiet = { site: '', silentAuth: true };
@@ -372,7 +384,7 @@ export const useCollabStore = defineStore('collab', () => {
     const sites: Loose[] = [];
     for (let i = 0; i < rows.length; i++) {
       if (rows[i] && rows[i].state === 'missing') continue;
-      const one = await probeSite(out, rows[i], stale);
+      const one = await probeSite(out, rows[i], stale, skipStatus);
       if (stale()) return null;
       if (one && String(one.code || '').trim()) sites.push(one);
     }
@@ -395,22 +407,23 @@ export const useCollabStore = defineStore('collab', () => {
     if (!show && ui.curView === 'collab') ui.switchView('overview');
   }
   // 旧的 collabRefreshFleet()
-  async function refreshFleet(): Promise<void> {
+  async function refreshFleet(forStatus = false): Promise<void> {
     if (s.fleetBusy) return;
     s.fleetBusy = true;
+    render();
     const epoch = s.epoch;
     try {
       const servers = serverList();
-      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch)));
+      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch, forStatus)));
       if (epoch !== s.epoch) return;
       s.fleet = probed.filter(Boolean);
       const found = collabCandidates(s.fleet);
       s.projects = found.projects;
       tabVisible.value = !!found.visible;
       if (!found.visible && ui.curView === 'collab') ui.switchView('overview');
-      else if (ui.curView === 'collab') render();
     } finally {
       s.fleetBusy = false;
+      render();
     }
   }
 
@@ -451,6 +464,12 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabGoWizard(project, mode)
   function goWizard(project: Loose, mode: string): void {
+    const issue = mode !== 'create' && groupIssue(project);
+    if (issue) {
+      ui.toast(issue, 'warn');
+      return;
+    }
+    s.epoch += 1;
     makeDraft(project, mode);
     if (mode === 'edit' && (s.draft.members || []).filter((m: Loose) => m.picked).length >= 2) {
       collabFillHosts(s.draft, s.fleet);
@@ -487,8 +506,7 @@ export const useCollabStore = defineStore('collab', () => {
       const conflict = collabGroupIdConflict(s.draft.group_id, s.draft.project_code, collabAllGroups(s.projects));
       if (conflict.conflict) { ui.toast('这个组标识已经用在工程「' + conflict.project_code + '」上', 'warn'); return; }
       if (!s.draft.brokerOrigin) { ui.toast('先选一台中继', 'warn'); return; }
-      const port = Number(s.draft.brokerPort);
-      if (!port || port < 1 || port > 65535) { ui.toast('端口要在 1 到 65535', 'warn'); return; }
+      if (portIssue()) { ui.toast(portIssue(), 'warn'); return; }
       collabFillHosts(s.draft, s.fleet);
       s.stage = 'assign';
       render();
@@ -535,13 +553,17 @@ export const useCollabStore = defineStore('collab', () => {
     s.busy = true;
     s.result = null;
     s.converge = null;
+    s.snap = null;
     s.live = '正在下发…';
-    if (s.draft) s.draft._plan = plan;
+    // 从组状态直接轮换时没有向导草稿。只保存本轮实际下发的成员，供进度和单站重试使用。
+    s.draft ??= { mode: plan.mode, project_code: plan.project_code };
+    s.draft._plan = plan;
     render();
     let result: Loose = null;
     try {
-      const singleRotate = plan && plan.mode === 'rotate' && Array.isArray(plan.members) && plan.members.length === 1;
-      result = singleRotate ? await collabRunSteps(planSteps(plan), plan, io(epoch)) : await collabRunDeploy(plan, io(epoch));
+      result = await collabRunDeploy(plan, io(epoch));
+    } catch (e) {
+      result = { ok: false, error: collabErrMessage(e) };
     } finally {
       if (epoch === s.epoch) s.busy = false;
     }
@@ -550,23 +572,24 @@ export const useCollabStore = defineStore('collab', () => {
     s.live = '';
     render();
     if (result && result.ok && !result.stopped) {
-      if ((plan.members || []).length >= 2) await waitConverge(plan, epoch);
-      else s.converge = { ok: true, reasons: [] };
+      await waitConverge(plan, epoch);
     }
     if (epoch === s.epoch) render();
   }
   // 旧的 collabConfirmDeploy()
   async function confirmDeploy(): Promise<void> {
     if (!s.precheckRows || !s.precheckRows.ok || !secrets) return;
-    const plan = planFromDraft();
+    const plan = s.draft?._plan;
+    const before = s.epoch;
+    if (!plan) return;
     const ok = await ui.askConfirm({
       title: '下发并激活？',
-      body: '将向 ' + plan.members.length + ' 个成员写入协同配置并激活。口令和共享密钥只在这次下发里使用，不写进组定义。',
+      body: '将向 ' + plan.members.length + ' 个成员写入协同配置并激活。' + (plan.forceRotate ? '将同时轮换全组密钥和中继口令。' : '口令和共享密钥不写进组定义。'),
       okLabel: '下发并激活'
     });
-    if (!ok) return;
+    if (!ok || s.busy || before !== s.epoch || plan !== s.draft?._plan) return;
     s.draft.plannedRev = plan.plannedRev;
-    await startDeploy(planFromDraft());
+    await startDeploy(plan);
   }
   // 旧的 collabRetryFrom(act, memberKey)
   function retryFrom(act: string, memberKey: string): void {
@@ -585,14 +608,21 @@ export const useCollabStore = defineStore('collab', () => {
       const rows = await readSnap(plan, epoch);
       if (!rows || epoch !== s.epoch) return;
       s.snap = { rows: rows, doctors: [] };
-      const got = convergence(rows.map((r: Loose) => r.status), rows.map((r: Loose) => r.peers), rows.length);
+      const got = convergence(rows.map((r: Loose) => r.status), rows.map((r: Loose) => r.peers), rows.length, rows.map((r: Loose) => r.location));
+      for (const row of rows) {
+        const generation = s.result?.generations?.[row.key];
+        if (generation && (!row.status?.active || row.status?.running_generation !== generation || row.status?.config_generation !== generation)) {
+          got.ok = false;
+          got.reasons.push(row.location + ' 尚未确认目标配置');
+        }
+      }
       s.converge = got;
       render();
       if (got.ok) return;
       await sleep(5000);
     }
     if (epoch !== s.epoch) return;
-    s.converge = s.converge || { ok: false, reasons: ['120 秒内还没收敛'] };
+    s.converge = { ...s.converge, timedOut: true };
     const rows = (s.snap && s.snap.rows) || [];
     const doctors: Loose[] = [];
     for (let i = 0; i < rows.length; i++) {
@@ -614,10 +644,11 @@ export const useCollabStore = defineStore('collab', () => {
   // 组状态：各成员的状态、对端、收件箱、实况，中继的状态
   // =========================================================================
   // 旧的 collabReadSnap(plan, epoch)
-  async function readSnap(plan: Loose, epoch: number | null): Promise<Loose[] | null> {
+  async function readSnap(plan: Loose, epoch: number | null, withActivity = true): Promise<Loose[] | null> {
     const members = (plan && plan.members) || [];
     const rows = await Promise.all(members.map(async (m: Loose) => {
       const key = collabMemberKey(m);
+      if (m.missing) return { key, location: m.location, activityDegraded: true };
       const base = collabApiBase(m);
       const site = collabSiteArg(m);
       const caps = serverCapsOf(m);
@@ -633,7 +664,7 @@ export const useCollabStore = defineStore('collab', () => {
       catch (e) { inbox = null; }
       let activity: Loose = null;
       let activityDegraded = !hasActivityCap;
-      if (hasActivityCap) {
+      if (withActivity && hasActivityCap && !document.hidden) {
         try {
           activity = collabUnwrap(await oldApi('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, fleet.getTokenForBase(base)));
         } catch (e) {
@@ -648,7 +679,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabReadBroker(latest)
   async function readBroker(latest: Loose): Promise<Loose> {
-    if (!latest || !latest.broker) return null;
+    if (!s.fleet?.some(server => server.origin && server.origin === latest?.broker?.server)) return null;
     const base = brokerBase(latest);
     const port = Number(latest.broker.port) || 1883;
     try {
@@ -657,11 +688,25 @@ export const useCollabStore = defineStore('collab', () => {
       return null;
     }
   }
-  // 组里各成员对应的站点（旧实现在 collabRefreshStatus、collabRefreshLiveOnly 里各写了一遍）
-  const membersOf = (open: Loose, latest: Loose): Loose[] => (latest.members || []).map((member: Loose) => {
-    const site = (open.project.sites || []).find((x: Loose) => collabSameMember(x, member));
-    return site || { origin: member.server, server: member.server, site: member.site, siteKey: '', base: '', location: member.location };
-  });
+  // 站点提供请求路由，组定义提供 location。未发现的站点不能回落到本机。
+  const membersOf = (open: Loose): Loose[] => collabStatusEntries(null, open).map(({ site, member }: Loose) =>
+    site ? { ...site, location: member.location } : { ...member, missing: true });
+  function groupIssue(project: Loose): string {
+    const buckets = project.group?.buckets;
+    if (!buckets?.length) return '';
+    if (buckets.length > 1) return '同一工程存在多个组标识（' + buckets.map((b: Loose) => b.group_id).join('、') + '），仅展示 ' + buckets[0].group_id + '。请核对各站点的组定义。';
+    const bucket = buckets[0];
+    if (!s.fleet?.some(server => server.origin && server.origin === bucket.latest.broker?.server)) return '未找到中继服务器，请核对服务器列表和组定义。';
+    if (bucket.behind?.some((r: Loose) => r.rev === bucket.maxRev)) return '相同版本的组定义内容不同，请核对各站点后再操作。';
+    const missing = membersOf({ project, bucket }).filter(m => m.missing);
+    if (missing.length) return '未找到站点 ' + missing.map(m => m.location).join('、') + '。请检查服务器连接，返回工程列表刷新。';
+    const invalid = membersOf({ project, bucket }).filter(m => m.managementIssue || !m.group || !m.config);
+    if (invalid.length) return '组管理只读。' + invalid.map(m => m.location + ' · ' + (m.managementIssue || '未读到组定义或已保存配置')).join('，') + '。现有同步保持运行。';
+    return '';
+  }
+  function memberSite(key: string): Loose {
+    return statusEntries(openBucket()).find(e => e.key === key)?.site;
+  }
   // 旧的 collabRefreshStatus()
   async function refreshStatus(): Promise<void> {
     const open = openBucket();
@@ -669,40 +714,46 @@ export const useCollabStore = defineStore('collab', () => {
     const epoch = s.epoch;
     const seq = ++s.refreshSeq;
     s.statusInFlight = true;
+    render();
     const latest = open.bucket.latest;
-    const members = membersOf(open, latest);
+    const members = membersOf(open);
     try {
-      const pair = await Promise.all([readSnap({ members: members }, epoch), readBroker(latest)]);
+      const pair = await Promise.all([readSnap({ members }, epoch, !s.livePaused), readBroker(latest)]);
       if (!pair[0] || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
       const now = Date.now();
       s.snap = { rows: pair[0], doctors: (s.snap && s.snap.doctors) || [], broker: pair[1], at: now };
-      s.liveEvents = liveEvents(s.liveState, { rows: pair[0] }, now);
-      s.liveState = liveMerge(latest, pair[0], now, s.liveState);
-      scheduleSyntheticReplay(s.liveEvents, latest, pair[0], now);
-      render();
+      if (!s.livePaused && !document.hidden) updateLive(latest, pair[0], now);
     } finally {
-      if (seq === s.refreshSeq) s.statusInFlight = false;
+      if (seq === s.refreshSeq) {
+        s.statusInFlight = false;
+        render();
+      }
     }
   }
   // 旧的 collabRefreshLiveOnly()：拓扑视图下每 2 秒只拉一次各成员的 activity，全量刷新在途时让路，免得旧结果反盖
+  function updateLive(latest: Loose, rows: Loose[], now: number): void {
+    // 第一帧只作基线，避免把打开面板前已完成的历史任务当成新传输回放。
+    s.liveEvents = s.liveState ? liveEvents(s.liveState, { rows }, now) : [];
+    s.liveState = liveMerge(latest, rows, now, s.liveState);
+    if (s.viewMode === 'topo') scheduleSyntheticReplay(s.liveEvents, latest, rows, now);
+  }
   async function refreshLiveOnly(): Promise<void> {
     const open = openBucket();
-    if (!open || s.busy || s.statusInFlight || s.stage !== 'status') return;
+    if (document.hidden || !open || s.busy || s.livePaused || s.statusInFlight || s.stage !== 'status' || (liveRequest && liveRequest === s.refreshSeq)) return;
     const epoch = s.epoch;
     const seq = ++s.refreshSeq;
+    liveRequest = seq;
     const latest = open.bucket.latest;
     const prevRows = (s.snap && s.snap.rows) || [];
-    const members = membersOf(open, latest);
+    const members = membersOf(open);
     const rows = await Promise.all(members.map(async (m: Loose) => {
       const key = collabMemberKey(m);
       const base = collabApiBase(m);
       const site = collabSiteArg(m);
       const caps = serverCapsOf(m);
-      let prev: Loose = null;
-      for (let i = 0; i < prevRows.length; i++) {
-        if (prevRows[i].key === key || prevRows[i].location === m.location) { prev = prevRows[i]; break; }
-      }
-      const hasActivityCap = (!caps || caps.indexOf('collab.activity.v1') >= 0) && !(prev && prev.activityDegraded);
+      const prev = prevRows.find((row: Loose) => row.key === key);
+      if (m.missing) return { key, location: m.location, activityDegraded: true };
+      const hasActivityCap = (!caps || caps.indexOf('collab.activity.v1') >= 0) && !(prev?.activityDegraded && prev.inbox);
       let activity: Loose = null;
       let activityDegraded = !hasActivityCap;
       let inbox = prev ? prev.inbox : null;
@@ -717,7 +768,7 @@ export const useCollabStore = defineStore('collab', () => {
       if (activityDegraded) {
         try {
           inbox = collabUnwrap(await oldApi('/v1/collab/inbox?limit=15', { site: site, silentAuth: true }, base, fleet.getTokenForBase(base)));
-        } catch (_) { /* 收件箱也读不到就用上一次的 */ }
+        } catch (_) { inbox = null; }
       }
       return {
         key: key,
@@ -729,13 +780,10 @@ export const useCollabStore = defineStore('collab', () => {
         activityDegraded: activityDegraded,
         caps: caps
       };
-    }));
-    if (epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
-    const now = Date.now();
-    s.snap = { rows: rows, doctors: (s.snap && s.snap.doctors) || [], broker: s.snap && s.snap.broker, at: now };
-    s.liveEvents = liveEvents(s.liveState, { rows: rows }, now);
-    s.liveState = liveMerge(latest, rows, now, s.liveState);
-    scheduleSyntheticReplay(s.liveEvents, latest, rows, now);
+    })).finally(() => { if (liveRequest === seq) liveRequest = 0; });
+    if (epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status' || s.livePaused) return;
+    s.snap = { ...s.snap, rows };
+    updateLive(latest, rows, Date.now());
     render();
   }
   // 旧的 collabReducedMotion()
@@ -754,6 +802,12 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabScheduleSyntheticReplay(events, latest, baseRows, baseNow)：
   // 小文件在两次轮询之间直接落盘的四步合成事件（0 / 400 / 800 / 1400ms）驱动到拓扑图过渡帧
+  function endReplay(): void {
+    if (!replayTimers.length) return;
+    clearReplayTimers();
+    const open = openBucket();
+    if (open && s.snap) s.liveState = liveMerge(open.bucket.latest, s.snap.rows, Date.now(), s.liveState);
+  }
   function scheduleSyntheticReplay(events: Loose[], latest: Loose, baseRows: Loose[], baseNow: number): void {
     clearReplayTimers();
     if (!Array.isArray(events) || !events.length || reducedMotion()) return;
@@ -764,8 +818,7 @@ export const useCollabStore = defineStore('collab', () => {
       const frameEvs = syn.filter((ev) => Number(ev.offsetMs) === offsetMs);
       if (!frameEvs.length) return;
       const applyFrame = (): void => {
-        if (s.stage !== 'status') return;
-        if (!s.liveState) return;
+        if (s.stage !== 'status' || s.livePaused || !s.liveState) return;
         for (let i = 0; i < frameEvs.length; i++) {
           const ev = frameEvs[i];
           const code = (ev.dbnum != null ? String(ev.dbnum) : '文件') + (ev.sesno != null ? ('·s' + ev.sesno) : '');
@@ -774,7 +827,7 @@ export const useCollabStore = defineStore('collab', () => {
           const dKey = 'dl:' + ev.from + '->' + ev.to;
           if (ev.stage === 'publish') {
             s.liveState.nodeLive[ev.from] = {
-              location: ev.from, state: 'publish', text: '发布 ' + code, percent: null, flash: true, taskId: '', incrementState: ''
+              location: ev.from, state: 'publish', text: '回放 · 发布 ' + code, percent: null, flash: true, taskId: '', incrementState: ''
             };
             s.liveState.edgeLive[mKey] = {
               key: mKey, liveState: 'broadcast', flying: true, flowing: false, chip: '广播 ' + code, concurrentCount: 1, items: [code]
@@ -787,10 +840,10 @@ export const useCollabStore = defineStore('collab', () => {
             delete s.liveState.edgeLive[mKey];
             delete s.liveState.edgeLive[subKey];
             s.liveState.edgeLive[dKey] = {
-              key: dKey, liveState: 'downloading', flying: false, flowing: true, percent: 65, chip: code + ' 下载中', concurrentCount: 1, items: [code]
+              key: dKey, liveState: 'downloading', flying: false, flowing: true, percent: null, chip: '回放 · ' + code, concurrentCount: 1, items: [code]
             };
             s.liveState.nodeLive[ev.to] = {
-              location: ev.to, state: 'downloading', text: '下载 ' + code, percent: 65, flash: false, taskId: '', incrementState: ''
+              location: ev.to, state: 'downloading', text: '回放 · 下载 ' + code, percent: null, flash: false, taskId: '', incrementState: ''
             };
           } else if (ev.stage === 'landed') {
             s.liveState = liveMerge(latest, baseRows, (baseNow || Date.now()) + offsetMs, s.liveState);
@@ -808,9 +861,17 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabGoStatus(project)
   function goStatus(project: Loose): void {
+    clearReplayTimers();
+    s.snap = null;
+    s.liveState = null;
+    s.liveEvents = [];
+    s.livePaused = false;
+    s.liveOnlyActive = false;
     s.stage = 'status';
     s.groupKey = project.key;
     s.draft = null;
+    secrets = null;
+    retryOperation = null;
     s.doctor = null;
     s.memberOpen = '';
     s.topoSel = '';
@@ -824,25 +885,25 @@ export const useCollabStore = defineStore('collab', () => {
   // 旧的 collabSetView(view)：组状态看列表还是拓扑，记在浏览器里
   function setView(view: string): void {
     s.viewMode = view === 'topo' ? 'topo' : 'list';
+    if (s.viewMode === 'list') endReplay();
     try { localStorage.setItem(COLLAB_VIEW_KEY, s.viewMode); } catch (_) { /* 存不了就只在这一次 */ }
     render();
   }
   // 旧的 collabToggleDoctor(memberKey)：问这一台重新预检
   async function toggleDoctor(memberKey: string): Promise<void> {
-    const plan = statusPlan();
-    const m = plan && collabMemberByKey(plan, memberKey);
+    const m = memberSite(memberKey);
     if (!m) return;
     s.memberOpen = memberKey;
-    s.doctor = { key: memberKey, loading: true, checks: [], error: '' };
+    const pending = { key: memberKey, loading: true, checks: [], error: '' };
+    s.doctor = pending;
     render();
-    const epoch = s.epoch;
     try {
       const res = await oldApi('/v1/collab/doctor', { site: collabSiteArg(m), silentAuth: true }, collabApiBase(m), fleet.getTokenForBase(collabApiBase(m)));
-      if (epoch !== s.epoch) return;
+      if (s.stage !== 'status' || s.doctor !== pending) return;
       const data = collabUnwrap(res);
       s.doctor = { key: memberKey, loading: false, checks: data.checks || [], error: '', latency_ms: data.latency_ms };
     } catch (e) {
-      if (epoch !== s.epoch) return;
+      if (s.stage !== 'status' || s.doctor !== pending) return;
       s.doctor = { key: memberKey, loading: false, checks: [], error: collabErrMessage(e) };
     }
     render();
@@ -879,7 +940,6 @@ export const useCollabStore = defineStore('collab', () => {
     if (!skipConfirm) { opOpenRotate(); return; }
     secrets = collabGenerateSecrets();
     const nextPlan = Object.assign({}, plan, { mode: 'rotate', secrets: secrets, revSame: true });
-    if (s.draft) s.draft._plan = nextPlan;
     await startDeploy(nextPlan);
   }
   // 旧的 collabBroadcast(act)：启动全组、停止全组、推送、拉齐
@@ -887,69 +947,103 @@ export const useCollabStore = defineStore('collab', () => {
   async function broadcast(act: string, only?: string[]): Promise<void> {
     const plan = statusPlan();
     if (!plan) return;
+    const before = s.epoch;
+    plan.mode = act;
     const op = act === 'start' ? 'activate' : act;
     if (act === 'stop') {
       const ok = await ui.askConfirm({ title: '停止全组？', body: '每个成员的中继都会停。组定义还在，可以再启动。', okLabel: '停止', danger: true });
-      if (!ok) return;
+      if (!ok || before !== s.epoch || s.busy) return;
     }
     let steps: Loose[] = collabBroadcastSteps(plan, op);
     if (only) steps = steps.filter((x: Loose) => x && x.member && only.indexOf(x.member) >= 0);
     const result = await runOpList(steps, plan);
     if (!result) return;
     const label = collabOpLabel(op);
+    retryOperation = null;
     s.opResult = result.ok ? null : Object.assign(opOutcome(label + '：有成员没做成', result, plan, steps), { act });
     ui.toast(result.ok ? (label + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
     render();
+    if (act === 'start' || act === 'stop') await refreshFleet(true);
     refreshStatus();
   }
   // 旧的 collabRemove(memberKey, rotateAfter)
-  async function remove(memberKey: string, rotateAfter: boolean): Promise<void> {
-    const plan = statusPlan();
-    if (!plan || !memberKey) return;
-    const reduced = collabWithoutMember(plan, memberKey);
-    const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
-    const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: secrets });
-    const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
-    if (!result) return;
-    ui.toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-    if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
-      await rotate(true, Object.assign({}, reduced, { groupDoc: doc, plannedRev: doc.rev }));
-      return;
-    }
-    if (result.ok) ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { rotate(); }, sticky: true });
-    s.epoch += 1;
-    await refreshFleet();
-    if (s.stage === 'status') refreshStatus();
+  function rememberFailure(title: string, result: Loose, plan: Loose, steps: Loose[], retry: () => Promise<void>): void {
+    retryOperation = result.preflightError ? null : retry;
+    s.opResult = { ...opOutcome(title, result, plan, steps), resumable: !!retryOperation, act: '' };
+    render();
   }
-  // 旧的 collabDissolve()：输入的组标识要和这一组的对得上
-  async function dissolve(): Promise<void> {
-    const open = openBucket();
-    const plan = statusPlan();
-    if (!open || !plan) return;
-    if (!collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id)) {
-      ui.toast('输入的组标识和「' + open.bucket.group_id + '」不一致', 'warn');
+  async function remove(memberKey: string, rotateAfter: boolean, plan = statusPlan()): Promise<void> {
+    if (!plan || !memberKey || !collabMemberByKey(plan, memberKey)) return;
+    if (plan.members.length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
       return;
     }
-    const result = await runOpList(collabDissolveSteps(plan), plan);
+    if (plan.mode !== 'remove') {
+      const old = plan.groupDoc;
+      plan = { ...plan, mode: 'remove', groupDoc: { ...old, updated_at: new Date().toISOString(), updated_by: 'web-dashboard',
+        rev: old.rev + 1, members: old.members.filter((m: Loose) => collabMemberKey(m) !== memberKey) } };
+    }
+    const steps = collabRemoveSteps(plan, memberKey);
+    const result = await runOpList(steps, plan);
     if (!result) return;
-    ui.toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
+    if (!result.ok) {
+      rememberFailure('移出未完成', result, plan, steps, () => remove(memberKey, rotateAfter, plan));
+      return;
+    }
+    s.opResult = null;
+    retryOperation = null;
+    ui.toast('已移出', 'ok');
+    const epoch = ++s.epoch;
+    await refreshFleet(true);
+    if (epoch !== s.epoch || s.stage !== 'status') return;
+    if (rotateAfter) {
+      const current = statusPlan();
+      if (!current || current.groupDoc.rev !== plan.groupDoc.rev || collabGroupSig(current.groupDoc) !== collabGroupSig(plan.groupDoc) ||
+          current.members.some((m: Loose) => collabMemberKey(m) === memberKey || m.managementIssue || m.group?.rev !== plan.groupDoc.rev)) {
+        ui.toast('已移出，剩余成员的版本未核实。请刷新后再轮换密钥。', 'warn');
+        return;
+      }
+      await rotate(true, current);
+      return;
+    }
+    ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: () => { rotate(); }, sticky: true });
+    refreshStatus();
+  }
+  async function dissolve(plan = confirmedPlan, typed = dom.opForm().dissolve): Promise<void> {
+    if (!plan || !collabDissolveMatch(typed, plan.group_id)) {
+      ui.toast('输入的组标识与待解散的组不一致', 'warn');
+      return;
+    }
+    plan.mode = 'dissolve';
+    plan.confirm = typed.trim();
+    const steps = collabDissolveSteps(plan);
+    const result = await runOpList(steps, plan);
+    if (!result) return;
+    if (!result.ok) {
+      rememberFailure('解散未完成', result, plan, steps, () => dissolve(plan, typed));
+      return;
+    }
+    ui.toast('组已解散', 'ok');
+    retryOperation = null;
+    s.opResult = null;
     secrets = null;
     s.stage = 'list';
     s.memberOpen = '';
     s.topoSel = '';
     s.epoch += 1;
-    refreshFleet();
+    await refreshFleet();
   }
-  // 旧的 collabRetryInbox(memberKey, ids)：把死信放回队列
   async function retryInbox(memberKey: string, ids: string[]): Promise<void> {
-    const plan = statusPlan();
-    const m = plan && collabMemberByKey(plan, memberKey);
+    if (s.busy || !statusPlan()) return;
+    const m = memberSite(memberKey);
     const list = (ids || []).filter(Boolean);
     if (!m) { ui.toast('没有这个成员', 'warn'); return; }
     if (!list.length) { ui.toast('没有可重试的死信', 'warn'); return; }
     // 多条时只给一句总结（逐条弹会刷屏），带上第一个原因
     let bad = 0;
     let why = '';
+    s.busy = true;
+    render();
     for (let i = 0; i < list.length; i++) {
       try {
         await send({
@@ -965,7 +1059,8 @@ export const useCollabStore = defineStore('collab', () => {
         if (!why) why = collabErrMessage(e);
       }
     }
-    if (!bad) ui.toast('已把死信放回队列', 'ok');
+    s.busy = false;
+    if (!bad) ui.toast(s.history?.inbox?.some((it: Loose) => list.includes(it.id) && it.state === 'settlement_pending') ? '已提交副本核对请求' : '已把死信放回队列', 'ok');
     else if (list.length === 1) ui.toast(why, 'bad');
     else if (bad === list.length) ui.toast(bad + ' 条死信都没能重试：' + why, 'bad');
     else ui.toast('还有 ' + bad + ' 条死信没能重试：' + why, 'warn');
@@ -980,9 +1075,9 @@ export const useCollabStore = defineStore('collab', () => {
   }
   function openHistory(memberKey: string): void {
     const open = openBucket();
-    const plan = statusPlan();
-    const m = plan && collabMemberByKey(plan, memberKey);
-    if (!open || !m) return;
+    const entry = statusEntries(open).find(e => e.key === memberKey);
+    if (!open || !entry?.site) return;
+    const m = { ...entry.site, location: entry.member.location };
     const caps = serverCapsOf(m);
     const hasCap = !caps || caps.indexOf(EVENTS_CAP) >= 0;
     const members: Loose[] = ((open.bucket.latest || {}).members) || [];
@@ -1115,26 +1210,30 @@ export const useCollabStore = defineStore('collab', () => {
   // 旧的 collabCover()：用最新的组定义盖住落后的成员
   async function cover(): Promise<void> {
     const open = openBucket();
-    if (!open) return;
+    if (!open || groupIssue(open.project)) return;
     const latest = open.bucket.latest;
-    const sites = (open.project.sites || []).filter((x: Loose) => {
-      if (!x.group && !x.parseError) return false;
-      if (x.group && collabCodeKey(x.group.group_id) !== open.bucket.key) return false;
-      return x.parseError || !x.group || Number(x.group.rev) !== open.bucket.maxRev;
+    const plan = statusPlan();
+    if (!plan) return;
+    plan.mode = 'cover';
+    const sites = membersOf(open).filter(m => !m.parseError && m.groupRev != null && m.groupRev < open.bucket.maxRev && collabCodeKey(m.group?.group_id) === open.bucket.key);
+    if (!sites.length) { ui.toast('没有可安全覆盖的旧版本，请核对各站点。', 'warn'); return; }
+    const before = s.epoch;
+    const ok = await ui.askConfirm({
+      title: '覆盖旧版组定义？',
+      body: '将 ' + sites.map(m => m.location).join('、') + ' 的组定义更新到 rev ' + open.bucket.maxRev + '。保留其他站点的定义。',
+      okLabel: '确认覆盖'
     });
-    if (!sites.length) { ui.toast('没有落后的成员', 'info'); return; }
-    const epoch = ++s.epoch;
-    s.busy = true;
-    render();
-    let bad = 0;
-    for (let i = 0; i < sites.length; i++) {
-      if (epoch !== s.epoch) return;
-      try { await send(collabCoverRequest(sites[i], latest)); }
-      catch (e) { bad += 1; ui.toast(collabErrMessage(e), 'bad'); }
+    if (!ok || before !== s.epoch || s.busy) return;
+    const steps = sites.map(site => ({ phase: 'member', op: 'group', member: collabMemberKey(site), wave: 0 }));
+    const result = await runOpList(steps, plan);
+    if (!result) return;
+    if (!result.ok) {
+      ui.toast(result.preflightError?.message || '组定义更新未完成，请刷新核对', 'warn');
+      return;
     }
-    s.busy = false;
-    if (epoch === s.epoch) ui.toast(bad ? '还有成员没盖上' : '已用最新的组定义覆盖', bad ? 'warn' : 'ok');
-    refreshFleet();
+    ui.toast('已更新组定义', 'ok');
+    await refreshFleet(true);
+    if (s.stage === 'status') refreshStatus();
   }
   // 旧的 collabCopyFw()：复制放行中继端口的防火墙命令。和旧实现一样只用 navigator.clipboard，不行就让人自己复制
   async function copyFw(): Promise<void> {
@@ -1157,8 +1256,7 @@ export const useCollabStore = defineStore('collab', () => {
   function opOkOn(): boolean {
     let on = s.opKind === 'remove' || s.opKind === 'rotate';
     if (s.opKind === 'dissolve') {
-      const open = openBucket();
-      on = !!(open && collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id));
+      on = !!(confirmedPlan && collabDissolveMatch(dom.opForm().dissolve, confirmedPlan.group_id));
     }
     return on;
   }
@@ -1168,25 +1266,28 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabOpCancel()
   function opCancel(): void {
+    confirmedPlan = null;
     s.opKind = '';
     ui.hideModal('collab-op-modal');
   }
   // 旧的 collabOpOpenDissolve()
   function opOpenDissolve(): void {
     const open = openBucket();
-    if (!open) return;
+    if (!open || groupIssue(open.project)) return;
     const latest = open.bucket.latest || {};
     const n = (latest.members || []).length;
     const b = latest.broker || {};
     const who = collabServerNameOf(s.fleet, b.server) || '中继';
     const user = b.username || collabUsername(latest.group_id || open.bucket.group_id);
+    confirmedPlan = statusPlan();
+    if (!confirmedPlan) return;
     s.opKind = 'dissolve';
     s.opMember = '';
     s.op.heading = '解散协同组 ' + (latest.group_id || open.bucket.group_id || '') + '？';
     s.op.dissolveLabel = '输入组标识 ' + (latest.group_id || open.bucket.group_id || '') + ' 确认';
     s.op.dissolveSteps = [
       n + ' 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
-      'broker ' + who + '：删除账号 ' + user + '（broker 本身继续跑，其他组不受影响）',
+      '核对 ' + who + ' 的账号归属，最后删除 ' + user + '。仅剩此账号时中继将停止。',
       '保留：各站的台账和压缩包，再加入时接着用'
     ];
     dom.setOpForm({ dissolve: '' });
@@ -1200,7 +1301,12 @@ export const useCollabStore = defineStore('collab', () => {
     const plan = statusPlan();
     const who = plan && collabMemberByKey(plan, memberKey);
     if (!who) return;
+    if ((plan.members || []).length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
+      return;
+    }
     const left = Math.max(0, ((plan.members || []).length) - 1);
+    confirmedPlan = plan;
     s.opKind = 'remove';
     s.opMember = memberKey;
     s.op.heading = '移出成员 ' + (who.location || '') + '？';
@@ -1221,13 +1327,14 @@ export const useCollabStore = defineStore('collab', () => {
     if (!plan) return;
     const n = (plan.members || []).length;
     const who = collabServerNameOf(s.fleet, plan.broker && (plan.broker.origin || plan.broker.server)) || '中继';
+    confirmedPlan = plan;
     s.opKind = 'rotate';
     s.opMember = '';
     s.op.heading = '轮换全组密钥？';
     s.op.rotateSteps = [
       '重新生成共享密钥和 broker 口令（只在本页内存）',
       'broker ' + who + '：更新账号的口令并重启',
-      n + ' 个成员逐个写新配置并重新激活'
+      '复核全部站点后，向 ' + n + ' 个成员写入配置并核对运行代次'
     ];
     s.op.okClass = 'primary';
     s.op.okLabel = '开始轮换';
@@ -1239,11 +1346,13 @@ export const useCollabStore = defineStore('collab', () => {
     if (!opOkOn() || s.busy) return;
     const kind = s.opKind;
     const member = s.opMember;
-    const rotateAfter = !!dom.opForm().removeRotate;
+    const form = dom.opForm();
+    const plan = confirmedPlan;
     opCancel();
-    if (kind === 'dissolve') await dissolve();
-    else if (kind === 'remove') await remove(member, rotateAfter);
-    else if (kind === 'rotate') await rotate(true);
+    if (!plan) return;
+    if (kind === 'dissolve') await dissolve(plan, form.dissolve);
+    else if (kind === 'remove') await remove(member, !!form.removeRotate, plan);
+    else if (kind === 'rotate') await rotate(true, plan);
   }
 
   // =========================================================================
@@ -1257,7 +1366,7 @@ export const useCollabStore = defineStore('collab', () => {
     const projectKey = ctx.project || '';
     const memberKey = ctx.member || '';
     if (act === 'refresh') { refreshFleet(); return; }
-    if (act === 'refresh-status') { refreshStatus(); return; }
+    if (act === 'refresh-status') { if (!s.statusInFlight && !s.fleetBusy) { await refreshFleet(true); if (s.stage === 'status') await refreshStatus(); } return; }
     if (act === 'open-wizard' || act === 'open-add' || act === 'open-edit' || act === 'open-status' || act === 'add' || act === 'edit') {
       const key = projectKey || s.groupKey;
       const project = collabProjectByKey(s.projects, key);
@@ -1279,14 +1388,19 @@ export const useCollabStore = defineStore('collab', () => {
       if (s.busy) return;
       s.epoch += 1;
       s.busy = false;
+      const afterDeploy = s.stage === 'progress';
+      clearReplayTimers();
       s.stage = 'list';
+      confirmedPlan = null;
+      retryOperation = null;
       s.draft = null;
       secrets = null;
       s.memberOpen = '';
       s.topoSel = '';
       s.history = null;
       s.opResult = null;
-      render();
+      if (afterDeploy) refreshFleet();
+      else render();
       return;
     }
     if (act === 'view-list' || act === 'view-topo') { setView(act === 'view-topo' ? 'topo' : 'list'); return; }
@@ -1297,29 +1411,10 @@ export const useCollabStore = defineStore('collab', () => {
       render();
       return;
     }
-    if (act === 'guide-step') {
-      s.guideStep = Math.max(0, Math.min(4, Number(ctx.step) || 0));
+    if (act === 'guide-step' || act === 'guide-prev' || act === 'guide-next') {
+      const step = act === 'guide-step' ? Number(ctx.step) : s.guideStep + (act === 'guide-prev' ? -1 : 1);
+      s.guideStep = Math.max(0, Math.min(4, step || 0));
       s.guideOpen = true;
-      render();
-      return;
-    }
-    if (act === 'guide-prev') {
-      s.guideStep = Math.max(0, (Number(s.guideStep) || 0) - 1);
-      s.guideOpen = true;
-      render();
-      return;
-    }
-    if (act === 'guide-next') {
-      s.guideStep = Math.min(4, (Number(s.guideStep) || 0) + 1);
-      s.guideOpen = true;
-      render();
-      return;
-    }
-    if (act === 'open-guide-step') {
-      if (s.busy) return;
-      s.guideStep = Math.max(0, Math.min(4, Number(ctx.step) || 0));
-      s.guideOpen = true;
-      s.stage = 'list';
       render();
       return;
     }
@@ -1328,7 +1423,7 @@ export const useCollabStore = defineStore('collab', () => {
       return;
     }
     if (act === 'guide-start-wizard') {
-      const project = collabProjectByKey(s.projects, projectKey) || s.projects[0];
+      const project = collabProjectByKey(s.projects, projectKey);
       if (project) goWizard(project, 'create');
       return;
     }
@@ -1340,22 +1435,37 @@ export const useCollabStore = defineStore('collab', () => {
       }
       return;
     }
-    if (act === 'live-pause') { s.livePaused = !s.livePaused; render(); return; }
+    if (act === 'live-pause') {
+      s.livePaused = !s.livePaused;
+      endReplay();
+      if (s.livePaused) {
+        if (liveRequest === s.refreshSeq && liveRequest) s.refreshSeq++;
+      } else refreshLiveOnly();
+      render();
+      return;
+    }
     if (act === 'live-filter') { s.liveOnlyActive = !s.liveOnlyActive; render(); return; }
     if (act === 'go-task') {
-      const taskId = ctx.taskId || '';
+      const dest = statusEntries(openBucket()).find(e => e.member.location === ctx.loc)?.site;
+      if (!dest || !ctx.taskId) { ui.toast('未找到接收站或任务，请刷新协同组', 'warn'); return; }
+      const base = collabApiBase(dest), site = collabSiteArg(dest);
+      const atReceiver = fleet.activeBase === base && fleet.curSite === site;
+      if (!atReceiver) fleet.switchTarget(base, undefined, site);
+      const epoch = fleet.epoch;
       ui.switchView('queue');
-      if (taskId) ui.toast('已切到增量任务（' + taskId + '）', 'info');
-      setTimeout(() => {
-        const runBox = document.getElementById('q-run');
-        const recBox = document.getElementById('q-recent');
-        const target = (runBox && runBox.textContent && taskId && runBox.textContent.indexOf(taskId) >= 0) ? runBox : (runBox && runBox.classList.contains('on') ? runBox : recBox);
-        if (target && target.scrollIntoView) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          target.classList.add('ct-flash-highlight');
-          setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
-        }
-      }, 60);
+      for (let i = 0; i < 40; i++) {
+        await sleep(200);
+        if (fleet.epoch !== epoch || fleet.activeBase !== base || fleet.curSite !== site || ui.curView !== 'queue') return;
+        const target = Array.from(document.querySelectorAll<HTMLElement>('[data-queue-task]')).find(el => el.dataset.queueTask === ctx.taskId);
+        if (!target) continue;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ behavior: reducedMotion() ? 'instant' : 'smooth', block: 'center' });
+        target.classList.add('ct-flash-highlight');
+        setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
+        ui.toast(ctx.loc + ' · 已定位任务 ' + ctx.taskId, 'info');
+        return;
+      }
+      ui.toast(ctx.loc + ' 的当前队列和最近记录中未找到任务 ' + ctx.taskId, 'warn');
       return;
     }
     if (act === 'member-open') {
@@ -1397,10 +1507,11 @@ export const useCollabStore = defineStore('collab', () => {
         return;
       }
     }
-    if (act === 'op-result-close') { s.opResult = null; render(); return; }
+    if (act === 'op-result-close') { retryOperation = null; s.opResult = null; render(); return; }
     if (act === 'op-retry-failed') {
       const r = s.opResult;
-      if (r && r.failed && r.failed.length) broadcast(r.act, r.failed.slice());
+      if (r?.resumable && retryOperation) await retryOperation();
+      else if (r?.act && r.failed?.length) await broadcast(r.act, r.failed.slice());
       return;
     }
     if (act === 'retry-inbox') { retryInbox(memberKey, [ctx.inboxId || '']); return; }
@@ -1415,7 +1526,7 @@ export const useCollabStore = defineStore('collab', () => {
       if (!m) return;
       m.dbnums = null;
       m.dbnumsErr = '';
-      // 旧实现在这里清掉这一组库勾选框的重画记号（data-stamp），新页面读完以后 render() 会重画
+      render();
       loadDbnums(m, s.epoch);
       return;
     }
@@ -1434,17 +1545,19 @@ export const useCollabStore = defineStore('collab', () => {
     if (field === 'dissolve') { opSync(); return; }
     if (field === 'history-dbnum' || field === 'history-peer') {
       if (!s.history) return;
-      if (field === 'history-dbnum') s.history.dbnum = el.value; else s.history.peer = el.value;
+      const filter = field === 'history-dbnum' ? 'dbnum' : 'peer';
+      if (s.history[filter] === el.value) return;
+      s.history[filter] = el.value;
       loadEvents(false);
       return;
     }
     if (!s.draft) return;
     if (field === 'group-id' || field === 'port') { patchBrokerMsg(); return; }
-    if (field === 'broker') { s.draft.brokerOrigin = el.value; patchMembersMeta(); return; }
+    if (field === 'broker') { s.draft.brokerOrigin = el.value; render(); return; }
     if (field === 'pick') {
       const m = collabDraftMember(s.draft, el.member || '');
       if (m && !m.locked) m.picked = !!el.checked;
-      patchMembersMeta();
+      render();
       return;
     }
     const m = collabDraftMember(s.draft, el.member || '');
@@ -1492,7 +1605,7 @@ export const useCollabStore = defineStore('collab', () => {
     if (!collabPollDue(hidden, s.tickN)) return;
     const info = fleet.agentInfo as Loose;
     if (info && Array.isArray(info.caps) && info.caps.indexOf('collab.v1') >= 0) tabVisible.value = true;
-    if (ui.curView === 'collab' && s.stage === 'status' && !s.busy) { refreshStatus(); return; }
+    if (ui.curView === 'collab' && s.stage === 'status' && !s.busy) { if (!s.statusInFlight) refreshStatus(); return; }
     if (s.tickN % 6 === 0) {
       if (ui.curView === 'collab' && s.stage === 'list' && !s.busy) refreshFleet();
       else refreshEntry();
@@ -1510,8 +1623,8 @@ export const useCollabStore = defineStore('collab', () => {
   }
 
   return {
-    s, paint, painted, tabVisible, render, bindCollabDom,
-    hasSecrets, openBucket, planFromDraft, statusPlan, summaryText, statusEntries, firewallText, opOkOn, reducedMotion,
+    s, paint, tabVisible, render, bindCollabDom,
+    hasSecrets, openBucket, groupIssue, planFromDraft, statusPlan, summaryText, statusEntries, firewallText, opOkOn, reducedMotion,
     boot, enter, tick, liveTick, refreshEntry, refreshFleet, refreshStatus, refreshLiveOnly,
     goWizard, goStatus, next, startPrecheck, confirmDeploy, startDeploy, retryFrom, setView, toggleDoctor,
     openHistory, loadEvents, loadInbox,

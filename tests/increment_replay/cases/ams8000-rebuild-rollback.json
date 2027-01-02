@@ -1,0 +1,32 @@
+{
+  "name": "ams8000-rebuild-rollback",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 727,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 727,
+    "records_present": [
+      "24384/24776",
+      "24384/23257"
+    ],
+    "stash_records": [
+      "24384/24776",
+      "24384/23257"
+    ]
+  },
+  "steps": [
+    {
+      "to": 725,
+      "hold_primary": true,
+      "restart_queued_rebuild": true,
+      "rebuild_review": "rollback"
+    }
+  ]
+}

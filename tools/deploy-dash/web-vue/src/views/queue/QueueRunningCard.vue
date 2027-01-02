@@ -53,7 +53,7 @@ const v = computed(() => {
     <div class="q-note">排到的库会出现在这里</div>
   </template>
   <template v-else>
-    <div class="q-run-head"><span class="q-dot accent"></span><span class="q-run-title">正在跑　库 {{ v.dbnum }}</span><span v-for="(c, i) in v.chips" :key="i" class="chip" :class="c.cls">{{ c.text }}</span><span v-if="v.taskId" class="q-run-id">{{ v.taskId }}</span></div>
+    <div class="q-run-head" :data-queue-task="v.taskId" tabindex="-1"><span class="q-dot accent"></span><span class="q-run-title">正在跑　库 {{ v.dbnum }}</span><span v-for="(c, i) in v.chips" :key="i" class="chip" :class="c.cls">{{ c.text }}</span><span v-if="v.taskId" class="q-run-id">{{ v.taskId }}</span></div>
     <div v-for="b in v.bars" :key="b.label" class="q-bar-row"><span class="q-bar-label">{{ b.label }}</span><span class="q-bar"><span class="q-bar-fill" :class="[b.cls, { vague: b.x.vague }]" :style="{ width: b.x.fill + '%' }"></span></span><span class="q-bar-text">{{ b.x.text }}<span v-if="b.x.failed" class="chip bad">失败 {{ qNum(b.x.failed) }}</span></span><span class="q-bar-pct">{{ b.x.pct === null ? '—' : b.x.pct + '%' }}</span><span v-if="b.x.note" class="q-bar-note">{{ b.x.note }}</span></div>
     <div v-if="v.steps" class="q-steps"><span v-for="(s, i) in v.steps" :key="i" class="q-step" :class="s.state"><span class="q-step-dot"></span>{{ s.label }}</span></div>
     <div class="q-run-foot"><span>{{ v.left }}</span><span>{{ v.right }}</span></div>

@@ -174,8 +174,9 @@ fn main() -> ExitCode {
 
 fn config(a: &Args) -> anyhow::Result<AgentConfig> {
     let root = a.root.clone().ok_or_else(|| anyhow::anyhow!("要给 --root <目录>"))?;
-    std::fs::create_dir_all(&root)?;
-    AgentConfig::load(root, a.listen)
+    let read_only=a.sub.as_deref().is_some_and(|s|INSTALL_SUBS.contains(&s));
+    if !read_only { std::fs::create_dir_all(&root)?; }
+    AgentConfig::load_mode(root, a.listen,!read_only)
 }
 
 /// 安装类子命令的退出码（0 / 1）转成进程退出码。
@@ -226,9 +227,12 @@ fn run(a: Args) -> anyhow::Result<u8> {
         }
         Some("install-boot-start") => {
             let cfg = config(&a)?;
-            Ok(exit_code(install::install_boot_start(&cfg, &program(), a.listen.is_some(), a.store_password, a.apply)))
+            Ok(exit_code(deploy_agent::boot::configure(&cfg, &program(), a.listen.is_some(), a.store_password, a.apply,None)))
         }
-        Some("uninstall-autostart") => Ok(exit_code(install::uninstall_autostart(a.apply))),
+        Some("uninstall-autostart") => {
+            let cfg=config(&a)?;
+            Ok(exit_code(install::uninstall_for_root(&cfg.root,&program(),a.apply)))
+        },
         Some(other) => anyhow::bail!("不认识的子命令 {other}\n{USAGE}"),
     }
 }

@@ -6,25 +6,28 @@ $production = @(
   'src/lib.rs',
   'src/runtime_exec',
   'src/e3d_direct',
-  'src/fast_model/room_sync',
-  'src/fast_model/batch_queue.rs',
-  'src/fast_model/cross_db_handoff.rs',
-  'src/fast_model/datacenter_delete_reader.rs',
-  'src/fast_model/model_coverage',
-  'src/fast_model/model_source.rs',
-  'src/fast_model/name_keyed_ledger.rs',
-  'src/fast_model/rigid_republish.rs',
-  'src/fast_model/task_change_list.rs',
-  'src/fast_model/unit_geometry_snapshot.rs',
-  'src/fast_model/window_root_plan.rs',
-  'src/fast_model/window_root_plan',
+  'src/room/read_through.rs',
+  'src/room/recompute.rs',
+  'src/room/recompute',
+  'src/room/reverse.rs',
+  'src/model/batch_queue.rs',
+  'src/model/cross_db_handoff.rs',
+  'src/model/datacenter_delete_reader.rs',
+  'src/model/coverage',
+  'src/model/source.rs',
+  'src/model/name_keyed_ledger.rs',
+  'src/model/rigid_republish.rs',
+  'src/model/task_change_list.rs',
+  'src/model/unit_geometry_snapshot.rs',
+  'src/model/window_root_plan.rs',
+  'src/model/window_root_plan',
   'src/model_domain',
   'src/store_ops',
   'python/src'
 )
 $forbidden = 'fast_model::legacy|fast_model::mesh_generate|fast_model::gen_model|use\s+[^;]*gen_all_geos_data|process_meshes_update_db_deep\s*\(|process_meshes_by_dbnos\s*\('
 
-# 不用 rg：GitHub 的 Windows runner 上没有它，这一步会在生产构建已经通过之后误红。
+# Use built-in commands on Windows runners without rg. Keep ASCII for PowerShell 5.1.
 $files = foreach ($root in $production) {
   if (Test-Path -LiteralPath $root -PathType Leaf) {
     Get-Item -LiteralPath $root

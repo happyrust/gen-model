@@ -23,6 +23,17 @@ pub const ZDJ000: &str = r"D:\AVEVA\Projects\E3D3.1\ZDJ\ZDJ000";
 pub const DIRS: [&str; 3] = [AMS000, ACP000, ZDJ000];
 pub const TEMPLATE_DIR_DEFAULT: &str = r"E:\reverse\e3d\shadow_e3d31_aps_all";
 
+pub fn sample_dirs() -> [PathBuf; 3] {
+    match std::env::var_os("MBD_AMS_ROOT").map(PathBuf::from) {
+        Some(root) => [
+            root.join("AvevaMarineSample/ams000"),
+            root.join("AvevaCatalogue/acp000"),
+            root.join("ZDJ/ZDJ000"),
+        ],
+        None => DIRS.map(PathBuf::from),
+    }
+}
+
 pub fn template_dir() -> PathBuf {
     std::env::var_os(TEMPLATE_DIR_ENV)
         .map(PathBuf::from)
@@ -37,12 +48,14 @@ pub fn open_with_uda(dbs: &[&str]) -> Option<Arc<DbSet>> { open_with(dbs, true) 
 
 fn open_with(dbs: &[&str], with_uda: bool) -> Option<Arc<DbSet>> {
     let templates = template_dir();
-    if !templates.join("attlib.dat").is_file() || !Path::new(AMS000).is_dir() {
-        eprintln!("SKIP: sample databases or templates not present ({AMS000}, {templates:?})");
+    let dirs = sample_dirs();
+    let design = &dirs[0];
+    if !templates.join("attlib.dat").is_file() || !design.is_dir() {
+        eprintln!("SKIP: sample databases or templates not present ({design:?}, {templates:?})");
         return None;
     }
-    if let Some(missing) = dbs.iter().find(|db| !Path::new(AMS000).join(db).is_file()) {
-        eprintln!("SKIP: {missing} not present in {AMS000}");
+    if let Some(missing) = dbs.iter().find(|db| !design.join(db).is_file()) {
+        eprintln!("SKIP: {missing} not present in {design:?}");
         return None;
     }
     let attlib = match e3d_attlib::AttlibData::parse_file(templates.join("attlib.dat")) {
@@ -52,7 +65,7 @@ fn open_with(dbs: &[&str], with_uda: bool) -> Option<Arc<DbSet>> {
             return None;
         }
     };
-    let resolvers: Vec<DirectoryDbResolver> = DIRS
+    let resolvers: Vec<DirectoryDbResolver> = dirs
         .iter()
         .filter(|dir| Path::new(dir).is_dir())
         .filter_map(|dir| DirectoryDbResolver::scan(&[PathBuf::from(dir)], &templates).ok())
@@ -81,7 +94,7 @@ fn open_with(dbs: &[&str], with_uda: bool) -> Option<Arc<DbSet>> {
     let template = template_file_for(&templates, "DESI").ok()?;
     for db in dbs {
         if let Err(error) = set.add_db(DbFilePin {
-            file: Path::new(AMS000).join(db),
+            file: design.join(db),
             template: template.clone(),
             db_type: Some("DESI".to_string()),
             sesno: None,

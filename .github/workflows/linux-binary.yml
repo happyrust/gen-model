@@ -81,7 +81,7 @@ jobs:
 
       # web_service/handlers.rs 用 include_bytes! 把 plant-ui 的 web/public 整个嵌进二进制，
       # 路径是 ../../../plant-ui/...，即 gen-model 检出目录的同级。只要 web/public 这一棵，
-      # 所以走 blob:none + sparse——整仓 240 MB，这样只拉这十个文件。
+      # 所以走 blob:none + sparse——整仓 240 MB，只拉网页发布目录。
       - name: Checkout plant-ui web assets
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -94,7 +94,10 @@ jobs:
           echo "plant-ui -> $(git -C plant-ui rev-parse --short HEAD)"
           for f in index.html config.example.json \
                    pkg/rs-plant.js pkg/rs-plant.d.ts \
-                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
+                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts pkg/rs-plant_bg.wasm.br \
+                   pkg/first-frame.js pkg/rs-plant-webgl2.js pkg/rs-plant-webgl2.d.ts \
+                   pkg/rs-plant-webgpu.js pkg/rs-plant-webgpu.d.ts pkg/rs-plant-webgpu_bg.wasm \
+                   pkg/rs-plant-webgpu_bg.wasm.d.ts pkg/rs-plant-webgpu_bg.wasm.br \
                    assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \

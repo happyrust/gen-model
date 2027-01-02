@@ -1,6 +1,7 @@
 // 设备清单
 remove function fn::gy_equip;
 DEFINE FUNCTION fn::gy_equip($refnos: array<record>) {
+    fn::require_room_reference();
     return select
         fn::pe_to_refno(id) as id,
         fn::remove_name_first_char(refno.NAME?:' ')?:'' as name, // 设备位号

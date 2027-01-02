@@ -136,9 +136,9 @@ async fn without_mosquitto_start_and_accounts_are_refused_and_site_paths_are_abs
     assert_eq!((start.status, start.error().as_str()), (409, proto::error_code::BROKER_NOT_INSTALLED), "{}", start.body);
 
     let put = call(addr, "PUT", "/v1/broker/accounts", Some(&format!(r#"{{"group_id":"scb-main","password":"{PASSWORD}"}}"#))).await;
-    assert_eq!((put.status, put.error().as_str()), (409, proto::error_code::BROKER_NOT_INSTALLED), "{}", put.body);
+    assert_eq!(put.status, 428);
     let short = call(addr, "PUT", "/v1/broker/accounts", Some(r#"{"group_id":"scb-main","password":"short"}"#)).await;
-    assert_eq!(short.status, 400, "{}", short.body);
+    assert_eq!(short.status, 428, "{}", short.body);
 
     let named = call(addr, "GET", "/v1/sites/AvevaMarineSample/broker/status", None).await;
     assert_eq!((named.status, named.error().as_str()), (404, "not_found"), "{}", named.body);
@@ -191,7 +191,9 @@ async fn a_real_mosquitto_starts_and_stops_on_a_random_port() {
     let h = start(&root).await;
     let addr = h.local_addr();
 
-    let put = call(addr, "PUT", "/v1/broker/accounts", Some(&format!(r#"{{"group_id":"scb-main","password":"{PASSWORD}"}}"#))).await;
+    let guard = call(addr,"GET","/v1/broker/status",None).await.json::<serde_json::Value>()["write_guard"].clone();
+    let plan = serde_json::json!({"phase":"apply","expected":guard,"kind":"create","group_id":"scb-main","project_code":"SCB","password":PASSWORD,"port":1883,"operation_id":"0123456789abcdef0123456789abcdef"});
+    let put = call(addr, "POST", "/v1/broker/management", Some(&plan.to_string())).await;
     assert_eq!(put.status, 200, "{}", put.body);
     let put: serde_json::Value = put.json();
     assert_eq!(put["username"], "collab-scb-main");

@@ -350,6 +350,23 @@ pub async fn collect_bootstrap_dbnums(
             )),
         }
     }
+    if !data_face.is_read_through() {
+        let requests=crate::runtime_exec::model_rebuild::views().await.unwrap_or_else(|error|{
+            warnings.push(format!("读取模型重建请求失败: {error:#}"));
+            Default::default()
+        });
+        for row in &mut dbnums {
+            let Some(n)=row["dbnum"].as_u64().and_then(|n|u32::try_from(n).ok()) else {continue};
+            if let Some(request)=requests.get(&n) {
+                row["rebuild_request"]=request.clone();
+            }
+            if let Some(reason)=crate::room::pending::reason(n) {
+                row["room_pending_reason"]=reason.into();
+                row["room_alignment"]=json!({"current":false,"generation":null,
+                    "resident_generation":crate::room::resident::resident_room_generation()});
+            }
+        }
+    }
     if data_face.is_read_through() {
         annotate_exclusion(&mut dbnums, |_, _| None);
     } else {
@@ -440,10 +457,21 @@ pub async fn collect_full_dbnums(
             annotate_ref0s(rows, |dbnum| skeleton.ref0s_of(dbnum));
         }
     }
+    // 仅完整查询提供。不能把扫描到的文件或已初始化子集当作已登记范围。
+    let name = aios_core::helper::to_e3d_name(mdb);
+    let mirror_scope = crate::e3d_direct::mdb_membership::get(project, name.as_ref())
+        .filter(|membership| membership.declaration_complete())
+        .map(|membership| {
+            let expected = membership.element_databases().map(|db| db.dbnum)
+                .chain(crate::options::extra_element_dbnums().iter().copied())
+                .collect::<std::collections::BTreeSet<_>>();
+            json!({"project":project, "mdb":mdb, "dbnums":expected})
+        });
     Ok(json!({
         "dbnums": dbnums,
         "warnings": report.warnings,
         "data_face": data_face.as_str(),
+        "mirror_scope": mirror_scope,
     }))
 }
 

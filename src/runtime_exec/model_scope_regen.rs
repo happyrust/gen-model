@@ -177,7 +177,7 @@ fn scope_element_is_gone(error: &anyhow::Error) -> bool {
 async fn wait_until_ready(increment: &crate::runtime_exec::increment_host::IncrementHost) {
     loop {
         let rooms_ready = !crate::options::room_membership()
-            || crate::fast_model::room_resident::current_for_calculation().is_ok();
+            || crate::room::resident::current_for_calculation().is_ok();
         if !increment.startup_reconcile_pending()
             && increment.require_model_generation().is_ok()
             && rooms_ready

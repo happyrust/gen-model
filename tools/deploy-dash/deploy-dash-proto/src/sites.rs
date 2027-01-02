@@ -104,6 +104,8 @@ pub struct CreateSiteRequest {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewSiteServices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
     pub database: u16,
     pub backend: u16,
     pub rs_server: u16,
@@ -189,6 +191,8 @@ pub struct SiteCreateChecked {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewSiteDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_advice: Option<crate::ResourceAdvice>,
     pub schema: u32,
     pub agent_version: String,
     /// 这台机器现在能不能新建站点。`false` 时 `reason` 是错误码（同 `POST /v1/sites` 的拒绝），`message` 是给人看的原因。

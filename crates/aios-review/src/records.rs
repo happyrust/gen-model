@@ -535,6 +535,32 @@ pub(super) async fn create_record(
     }
     let expected_status = task_context.status.clone();
     let form_id = task_context.form_id;
+    // 旧快照允许条目省略单号，但明确声明的归属必须与服务器解析的任务一致。
+    let wrong_form = |id: &str| !id.trim().is_empty() && id.trim() != form_id.trim();
+    let foreign_item = [
+        &request.annotations, &request.cloud_annotations, &request.rect_annotations,
+        &request.obb_annotations, &request.measurements,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|item| {
+        ["formId", "form_id"].iter().any(|key| match item.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(id)) => wrong_form(id),
+            Some(_) => true,
+        })
+    });
+    if request.form_id.as_deref().is_some_and(wrong_form) || foreign_item {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ConfirmedRecordResponse {
+                success: false,
+                record: None,
+                records: None,
+                error_message: Some("确认数据单号与当前校审任务不一致，请重新核对".to_string()),
+            }),
+        );
+    }
     let operator_name = preferred_name(Some(claims.user_name.as_str()), claims.user_id.as_str());
     let record_type = if request.r#type.trim().is_empty() {
         "batch".to_string()
@@ -570,11 +596,9 @@ pub(super) async fn create_record(
             .bind(("id", record_id.clone())),
     )
     .await
+    .and_then(|mut response| response.take::<Vec<ReviewRecordRow>>(0).map_err(anyhow::Error::from))
     {
-        Ok(mut response) => {
-            let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
-            rows.into_iter().next()
-        }
+        Ok(rows) => rows.into_iter().next(),
         Err(e) => {
             warn!("Failed to query existing confirmed record: {}", e);
             return (
@@ -1232,9 +1256,9 @@ pub(super) async fn get_records_by_task(Path(task_id): Path<String>) -> impl Int
         db.query(sql).bind(("task_id", task_id)),
     )
     .await
+    .and_then(|mut response| response.take::<Vec<ReviewRecordRow>>(0).map_err(anyhow::Error::from))
     {
-        Ok(mut response) => {
-            let rows: Vec<ReviewRecordRow> = response.take(0).unwrap_or_default();
+        Ok(rows) => {
             let records: Vec<ConfirmedRecordWithMeta> = rows
                 .into_iter()
                 .map(confirmed_record_with_meta_from_row)

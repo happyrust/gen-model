@@ -11,7 +11,7 @@ const r = computed(() => {
   void collab.paint;
   const o: Loose = collab.s.opResult;
   if (!o) return null;
-  return { title: o.title as string, rows: (o.rows || []) as Loose[], canRetry: !!(o.failed && o.failed.length), dis: collab.s.busy };
+  return { title: o.title as string, rows: (o.rows || []) as Loose[], canRetry: !!(o.resumable || (o.act && o.failed?.length)), dis: collab.s.busy };
 });
 </script>
 

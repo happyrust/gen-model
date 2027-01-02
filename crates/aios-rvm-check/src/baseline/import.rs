@@ -293,6 +293,10 @@ impl Builder {
                     None => (None, true),
                 }
             }
+            None if matches!(geometry.kind, GeometryKind::Snout(_) | GeometryKind::Cylinder(_)) => {
+                let aabb = circular_ends_mm(&geometry.kind, geometry.transform.to_cols_array());
+                (aabb, aabb.as_ref().is_none_or(is_degenerate))
+            }
             None => {
                 let bbox = geometry.bbox_world;
                 if bbox.is_valid() {
@@ -359,6 +363,45 @@ impl Builder {
             },
         }
     }
+}
+
+/// A rotated local square encloses empty corners outside a circular end (#592).
+/// Project each end as center + u cos(t) + v sin(t). The side is ruled, so
+/// its extrema also lie on the ends, including eccentric and sheared snouts.
+fn circular_ends_mm(kind: &GeometryKind, cols: [f32; 12]) -> Option<[f64; 6]> {
+    let (axis, ends) = match kind {
+        GeometryKind::Snout(d) => (
+            [d.offset_x, d.offset_y, d.height],
+            [
+                (d.radius_bottom, d.bottom_shear_x, d.bottom_shear_y),
+                (d.radius_top, d.top_shear_x, d.top_shear_y),
+            ],
+        ),
+        GeometryKind::Cylinder(d) => ([0., 0., d.height], [(d.radius, 0., 0.); 2]),
+        _ => return None,
+    };
+    let c = cols.map(f64::from);
+    let [dx, dy, dz] = axis.map(f64::from);
+    let mut result = [0.; 6];
+    for i in 0..3 {
+        let (x, y, z) = (c[i], c[i + 3], c[i + 6]);
+        let half = (dx * x + dy * y + dz * z) / 2.;
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for (sign, (radius, sx, sy)) in [-1., 1.].into_iter().zip(ends) {
+            let center = c[i + 9] + sign * half;
+            let extent = f64::from(radius)
+                * (x + z * f64::from(sx).tan()).hypot(y + z * f64::from(sy).tan());
+            if !center.is_finite() || !extent.is_finite() || radius < 0. {
+                return None;
+            }
+            min = min.min(center - extent);
+            max = max.max(center + extent);
+        }
+        result[i] = min * M_TO_MM;
+        result[i + 3] = max * M_TO_MM;
+    }
+    Some(result)
 }
 
 fn is_degenerate(aabb: &[f64; 6]) -> bool {
@@ -887,6 +930,44 @@ pub fn default_snapshot_path(rvm_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circular_bounds_use_rotated_rims_and_world_translation() {
+        use rvm_rs::store::geometry::{Cylinder, Snout};
+        let a = 0.001 * std::f32::consts::FRAC_1_SQRT_2;
+        let m = [a, a, 0., -a, a, 0., 0., 0., 0.001, 1., 2., 3.];
+        let cone = GeometryKind::Snout(Snout {
+            radius_bottom: 150., radius_top: 130., height: 170.,
+            offset_x: 0., offset_y: 0., bottom_shear_x: 0., bottom_shear_y: 0.,
+            top_shear_x: 0., top_shear_y: 0.,
+        });
+        let cylinder = GeometryKind::Cylinder(Cylinder { radius: 150., height: 170. });
+        for shape in [cone, cylinder] {
+            let bounds = circular_ends_mm(&shape, m).unwrap();
+            let expected = [850., 1850., 2915., 1150., 2150., 3085.];
+            for (value, target) in bounds.into_iter().zip(expected) {
+                assert!((value - target).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn circular_bounds_keep_offset_shear_and_tilt() {
+        use rvm_rs::store::geometry::Snout;
+        let mut d = Snout {
+            radius_bottom: 10., radius_top: 5., height: 20.,
+            offset_x: 4., offset_y: 6., bottom_shear_x: std::f32::consts::FRAC_PI_4,
+            bottom_shear_y: 0., top_shear_x: 0., top_shear_y: 0.,
+        };
+        // World axes = (local Z, local X, local Y).
+        let m = [0., 0.001, 0., 0., 0., 0.001, 0.001, 0., 0., 0., 0., 0.];
+        let bounds = circular_ends_mm(&GeometryKind::Snout(d.clone()), m).unwrap();
+        for (value, target) in bounds.into_iter().zip([-20., -12., -13., 10., 8., 8.]) {
+            assert!((value - target).abs() < 0.001);
+        }
+        d.radius_top = f32::NAN;
+        assert!(circular_ends_mm(&GeometryKind::Snout(d), m).is_none());
+    }
 
     #[test]
     fn member_aabb_ignores_degenerate_geometry() {

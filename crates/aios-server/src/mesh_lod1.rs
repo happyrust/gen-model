@@ -1,6 +1,6 @@
 //! 显示用粗网格的回填接口（ADR-096）：`POST /api/v1/mesh-lod1/backfill` 起任务、
 //! `GET /api/v1/mesh-lod1/backfill/{id}` 看进度与账。回填本身在
-//! [`aios_database::fast_model::mesh_lod1`] 与 `E3dModelService::backfill_lod1`，这里只做校验、登记和取回。
+//! [`aios_database::model::mesh_lod1`] 与 `E3dModelService::backfill_lod1`，这里只做校验、登记和取回。
 //! 为什么要有它：开着 `AIOS_MESH_LOD1` 的生成会顺手产粗网格，但开关之前就生成好的库一个粗网格
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use aios_database::store_ops::task_registry::{TASK_KIND_MESH_LOD1_BACKFILL, TaskRegistry, TaskState};
-use aios_database::fast_model::mesh_lod1::{Lod1BackfillReport, lod1_enabled, prepare_canonical_lod1};
+use aios_database::model::mesh_lod1::{Lod1BackfillReport, lod1_enabled, prepare_canonical_lod1};
 use crate::handlers::{ProjectReq, resolve_identity};
 use crate::{ApiError, AppState};
 
@@ -101,7 +101,7 @@ async fn run_backfill(
     tokio::task::spawn_blocking(move || prepare_canonical_lod1(&mesh_dir))
         .await
         .map_err(|error| anyhow::anyhow!("标准图元粗网格预生成任务异常结束: {error}"))?;
-    let service = aios_database::fast_model::e3d_model_service::E3dModelService::from_current().await?;
+    let service = aios_database::model::service::E3dModelService::from_current().await?;
     let mut total = Lod1BackfillReport::default();
     let base_done = AtomicUsize::new(0);
     let base_total = AtomicUsize::new(0);
@@ -148,7 +148,7 @@ pub async fn backfill_get(State(state): State<AppState>, Path(id): Path<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aios_database::fast_model::mesh_lod1::Lod1Bake;
+    use aios_database::model::mesh_lod1::Lod1Bake;
 
     #[test]
     fn dbnums_are_deduplicated_sorted_and_never_empty() {

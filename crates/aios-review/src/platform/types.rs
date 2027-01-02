@@ -260,6 +260,9 @@ pub struct VerifyWorkflowData {
 
 #[derive(Debug, Serialize, Default)]
 pub struct SyncWorkflowData {
+    /// 只在流转已提交但详情回读失败时返回，调用方不能用空集合覆盖已加载的证据。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details_unavailable: Option<bool>,
     pub models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,

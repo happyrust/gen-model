@@ -196,6 +196,9 @@ struct Cli {
     e3d_project: String,
     #[arg(long, default_value = "SYSTEM/XXXXXX")]
     e3d_login: String,
+    /// Read the SITE operator login from the process environment only.
+    #[arg(long, requires = "check_driver", conflicts_with = "e3d_login")]
+    site_login_env: bool,
     #[arg(long, default_value = "/ALL")]
     e3d_mdb: String,
     /// Seconds to wait for the session's `L3-ALIVE` sentinel before giving up.
@@ -627,7 +630,19 @@ fn main() -> Result<()> {
         project_evar,
         project: cli.e3d_project,
         project_name,
-        login: cli.e3d_login,
+        login: if cli.site_login_env {
+            let login = std::env::var("SITE_DESIGN_LOGIN").context("SITE_DESIGN_LOGIN is required")?;
+            let (user, password) = login.split_once('/').context("invalid SITE operator login")?;
+            ensure!(
+                !user.is_empty()
+                    && !password.is_empty()
+                    && !login.chars().any(|c| c.is_control() || c.is_whitespace() || "\"%&|<>^!".contains(c)),
+                "invalid SITE operator login"
+            );
+            login
+        } else {
+            cli.e3d_login
+        },
         mdb: cli.e3d_mdb,
         install_dir: None,
         alive_timeout: Duration::from_secs(cli.alive_timeout_secs),

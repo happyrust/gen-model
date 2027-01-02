@@ -11,6 +11,12 @@ on:
       - 'ci/ubuntu-stack-*'
   workflow_dispatch:
     inputs:
+      variant:
+        description: '监控部署包项目类型，HD 取 develop，HH 取 hh-develop'
+        type: choice
+        options: [HD, HH]
+        default: HD
+        required: true
       vendor_ref:
         description: '五个 vendor 仓统一使用的分支或提交'
         required: false
@@ -26,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-stack-build-${{ github.ref }}
+  group: linux-stack-build-${{ github.ref }}-${{ inputs.variant || 'HD' }}
   cancel-in-progress: true
 
 env:
@@ -49,6 +55,19 @@ jobs:
         with:
           path: gen-model
 
+      - name: Select stack variant
+        env:
+          REQUESTED_VARIANT: ${{ inputs.variant || 'HD' }}
+        run: |
+          set -euo pipefail
+          case "$REQUESTED_VARIANT" in
+            HD) branch=develop ;;
+            HH) branch=hh-develop ;;
+            *) exit 2 ;;
+          esac
+          echo "STACK_VARIANT=${REQUESTED_VARIANT,,}" >> "$GITHUB_ENV"
+          echo "RS_BRANCH=$branch" >> "$GITHUB_ENV"
+
       - name: Checkout vendor path dependencies
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -65,11 +84,26 @@ jobs:
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
           done
-          git clone --quiet --depth 1 --branch develop \
-            "https://x-access-token:${GH_PAT}@github.com/happyrust/rs-server.git" rs-server
-          echo "rs-server -> $(git -C rs-server rev-parse --short=12 HEAD)"
           mkdir -p gen-model/vendor
           ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
+
+      - name: Checkout rs-server source
+        env:
+          RS_GITEE_URL: ${{ secrets.RS_SERVER_GITEE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "$STACK_VARIANT" == hh || -n "$RS_GITEE_URL" ]]; then
+            [[ "$RS_GITEE_URL" =~ ^https://([^/@]+@)?gitee\.com/[A-Za-z0-9._-]+/rs-server(\.git)?$ ]] || {
+              echo "请配置指向 Gitee rs-server 的 RS_SERVER_GITEE_URL 仓库密钥" >&2
+              exit 1
+            }
+            GIT_CONFIG_GLOBAL=/dev/null git -c http.followRedirects=false clone --quiet --depth 1 --branch "$RS_BRANCH" "$RS_GITEE_URL" rs-server
+            git -C rs-server remote remove origin
+          else
+            git clone --quiet --depth 1 --branch "$RS_BRANCH" "https://github.com/happyrust/rs-server.git" rs-server
+          fi
+          test "$(git -C rs-server branch --show-current)" = "$RS_BRANCH"
+          echo "rs-server $RS_BRANCH -> $(git -C rs-server rev-parse HEAD)"
 
       - name: Checkout plant-ui web assets
         env:
@@ -83,7 +117,10 @@ jobs:
           echo "plant-ui -> $(git -C plant-ui rev-parse --short=12 HEAD)"
           for f in index.html config.example.json \
                    pkg/rs-plant.js pkg/rs-plant.d.ts \
-                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
+                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts pkg/rs-plant_bg.wasm.br \
+                   pkg/first-frame.js pkg/rs-plant-webgl2.js pkg/rs-plant-webgl2.d.ts \
+                   pkg/rs-plant-webgpu.js pkg/rs-plant-webgpu.d.ts pkg/rs-plant-webgpu_bg.wasm \
+                   pkg/rs-plant-webgpu_bg.wasm.d.ts pkg/rs-plant-webgpu_bg.wasm.br \
                    assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \
@@ -95,6 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           JQ="$(command -v jq)" bash gen-model/scripts/stack/linux/tests/run.sh
+          bash gen-model/scripts/stack/linux/tests/pack-variant.sh
 
       - name: Install system build dependencies
         run: |
@@ -183,8 +221,9 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p aios-server --bin aios-database \
             --no-default-features \
-            --features project_hd,http_api
+            --features "project_${STACK_VARIANT},http_api"
           ./target/release/aios-database version
+          grep -aqF "aios-project-variant=$STACK_VARIANT" target/release/aios-database
 
       - name: Save aios-database Linux cargo cache
         if: always() && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -217,8 +256,12 @@ jobs:
         run: |
           set -euo pipefail
           export RS_SERVER_COMMIT="$(git rev-parse HEAD)"
-          cargo build --release --locked
+          cargo build --release --locked --bin rs-server --no-default-features --features "$STACK_VARIANT"
           test -x target/release/rs-server
+          grep -aqF "rs-server-commit=$RS_SERVER_COMMIT" target/release/rs-server
+          detected=hd
+          if grep -aqF /get_gy_bran_data_excel target/release/rs-server; then detected=hh; fi
+          test "$detected" = "$STACK_VARIANT"
 
       - name: Save rs-server Linux cargo cache
         if: always() && steps.rs-cache.outcome == 'success' && steps.rs-cache.outputs.cache-hit != 'true'
@@ -242,13 +285,16 @@ jobs:
           {
             echo "commit=${GITHUB_SHA}"
             echo "ref=${GITHUB_REF}"
+            echo "project_variant=$STACK_VARIANT"
+            echo "rs_server_branch=$RS_BRANCH"
+            echo "rs_server_commit=$(git -C rs-server rev-parse HEAD)"
             echo "vendor_ref=${VENDOR_REF}"
             echo "plant_ui_ref=${PLANT_UI_REF}"
             echo "built_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             echo "backend_version=$(./dist/ubuntu-stack-linux-x64/aios-database version | head -1)"
             echo "agent_version=$(./dist/ubuntu-stack-linux-x64/deploy-dash-agent --version | head -1)"
           } > "$out/BUILD.txt"
-          ( cd "$out" && sha256sum aios-database deploy-dash-agent BUILD.txt > SHA256SUMS )
+          ( cd "$out" && sha256sum aios-database rs-server deploy-dash-agent BUILD.txt > SHA256SUMS )
           cat "$out/BUILD.txt"
           cat "$out/SHA256SUMS"
 

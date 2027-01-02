@@ -17,7 +17,7 @@ Suites marked `e3d_verified` ship live-verified E3D PML macros under `pml/*.mac`
 
 ## Usage
 
-Validate static manifest schema, case-sensitive 143/143 cross-check against `RULES`, `BRAN_RULES`, `ROOM_RULES`, and `ATTR_RULES` in `src/fast_model/rule_check/`, and PML declaration parity for `e3d_verified` suites:
+Validate static manifest schema, case-sensitive 143/143 cross-check against `RULES`, `BRAN_RULES`, `ROOM_RULES`, and `ATTR_RULES` in `src/spatial/rule_check/`, and PML declaration parity for `e3d_verified` suites:
 
 ```powershell
 pwsh -NoProfile -File scripts/e3d/rule_check_discipline_suites/Invoke-AllRuleOracles.ps1 -CheckOnly

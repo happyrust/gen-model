@@ -3,6 +3,7 @@
 // 增量同步开关加几枚标签和外链一排。各页都看得到。接替旧的 heroSet / heroFix / renderHero / renderSubRow / setLink，
 // 以及 renderEmpty 里这三排的那一段（还没拿到过状态时的样子）。
 import { computed } from 'vue';
+import VerificationToggle from './VerificationToggle.vue';
 import { safeUrl } from '../../domain/core.js';
 import {
   RS_FORWARD_MAJORS,
@@ -181,9 +182,10 @@ const rsForwardBar = computed(() => {
   const rsOk = rs.state === 'ok';
   const hasUser = !!rsForward.selectedUser;
   const parts: string[] = [];
-  if (rsForward.error) parts.push(rsForward.error);
-  else if (rsForward.fallbackReason) parts.push(rsForward.fallbackReason);
-  else if (rsForward.source) parts.push(`来源：${rsForward.source === 'puhua' ? '普华人员库' : 'PDMS USER'}（共 ${rsForward.users.length} 人）`);
+  // 旧版 rs-server 的人员库提示仍可能带旧名称，只调整展示文案。
+  const reason = rsForward.error || rsForward.fallbackReason;
+  if (reason) parts.push(reason.replace(/\u666e\u534e(?:平台)?/g, '布置平台'));
+  else if (rsForward.source) parts.push(`来源：${rsForward.source === 'puhua' ? '布置平台人员库' : 'PDMS USER'}（共 ${rsForward.users.length} 人）`);
   else if (rsForward.loading) parts.push('正在加载测试人员…');
   else if (!rsOk) parts.push('rs-server 未就绪，起好后自动拉取人员列表');
   if (rsForward.selectedUser) {
@@ -237,6 +239,7 @@ function onForwardRoleChange(e: Event): void {
         <span>增量同步</span>
         <span id="queue-desc" class="toggle-desc">{{ queue.desc }}</span>
       </button>
+      <VerificationToggle v-if="ui.curView === 'overview'" :offline="queue.off" />
       <button @click="ui.switchView('dbnums')">生成模型…</button>
       <span id="hero-chips" class="chips"><button v-if="chips.drift" :key="chips.sig + '/drift'" type="button" class="chip warn" data-chip="drift" aria-haspopup="true" aria-expanded="false" @click="openDrift"><AppIcon name="alert" cls="sm" />配置不一致 {{ chips.drift }}</button><button v-if="chips.doctor" :key="chips.sig + '/doctor'" type="button" class="chip warn" data-chip="doctor" :data-job="chips.doctor.job" @click="jobs.showJob(chips.doctor.job)"><AppIcon name="alert" cls="sm" />自检 {{ chips.doctor.n }} 项</button><button v-if="chips.notices" :key="chips.sig + '/notices'" type="button" class="chip" data-chip="notices" aria-haspopup="true" aria-expanded="false" @click="openNotices"><AppIcon name="info" cls="sm" />通知 {{ chips.notices }}</button><span v-if="chips.lock" :key="chips.sig + '/lock'" class="chip" tabindex="0" :data-tip="chips.lock.tip"><AppIcon name="clock" cls="sm" />另一个 {{ chips.lock.cmd }} 在跑</span></span>
     </div>

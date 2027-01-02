@@ -4,10 +4,13 @@
 // 列表视图下传 null，这里不动；布局超限时只写原因和「改看列表」。模板里宿主元素保持是空的。
 import { onMounted, ref, watch } from 'vue';
 import type { CollabData } from '../../stores/collabStore';
+import { useTopoWidth } from './useTopoWidth';
 import { topoMount } from './topoMount';
 
 const props = defineProps<{ model: CollabData }>();
 const host = ref<HTMLElement | null>(null);
+const emit = defineEmits<{ resize: [width: number] }>();
+watch(useTopoWidth(host), width => emit('resize', width));
 
 function paint(): void {
   const el = host.value;
@@ -44,5 +47,5 @@ watch(() => props.model, paint, { flush: 'post' });
 </script>
 
 <template>
-  <div ref="host" data-collab-topo-host class="ct-host"></div>
+  <div ref="host" data-collab-topo-host class="ct-host" role="group" aria-label="协同拓扑，选择站点或连线查看详情"></div>
 </template>

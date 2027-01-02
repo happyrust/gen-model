@@ -559,3 +559,25 @@ async fn a_paused_service_is_resumed_from_the_panel() {
     a.h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_watchdog_write_does_not_publish_or_audit_success() {
+    let root=temp_root("write-fault");
+    let a=start(&root,FixtureName::RunningHealthy,quick()).await;
+    assert_eq!(put(a.addr,proto::paths::WATCHDOG,r#"{"enabled":false}"#).await.status,200);
+    let obstacle=a.saved.with_extension("json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    let reply=put(a.addr,proto::paths::WATCHDOG,r#"{"enabled":true}"#).await;
+    assert_eq!(reply.status,500);
+    assert!(!watchdog_view(a.addr).await.view.enabled);
+    assert_eq!(saved_now(&a.saved)["enabled"],false);
+    assert_eq!(request_audit(&a.audit,"watchdog.set").last().unwrap().1,"failed");
+    a.h.shutdown().await;
+    std::fs::remove_dir(&obstacle).unwrap();
+    let b=start(&root,FixtureName::RunningHealthy,quick()).await;
+    assert!(!watchdog_view(b.addr).await.view.enabled);
+    assert_eq!(put(b.addr,proto::paths::WATCHDOG,r#"{"enabled":true}"#).await.status,200);
+    assert_eq!(saved_now(&b.saved)["enabled"],true);
+    b.h.shutdown().await;
+}

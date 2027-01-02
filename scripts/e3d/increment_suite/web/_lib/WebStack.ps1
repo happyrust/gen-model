@@ -89,7 +89,7 @@ function New-WebStackPlan {
         仓根那份是给现网用的：工程路径、接口地址、数据库地址、局域网里的几台服务都得改写。改写清单里的键仓根配置里必须都有，
         少一个就抛错（说明配置的键变了，得先看清再接着做）。认不出的行（不是「键 = 值」）也抛错。
         -DbSecret 不给时用占位值：启动前检查不看口令，只有真起的时候才需要真口令。
-        -WatchPollSecs 大于 0：后端自己跟库文件的间隔拉到这么多秒、关掉周期对账（验收「库变了、后端还没跟上」那一段时用）。
+        -WatchPollSecs 大于 0 时只按指定间隔轮询，验收「库变了、后端还没跟上」。
     #>
     param(
         [Parameter(Mandatory)]$Settings,
@@ -161,6 +161,9 @@ function New-WebStackPlan {
         $serverEnv[$name] = [string]$s.extra_env[$name]
     }
     if ($WatchPollSecs -gt 0) {
+        # -NoFollow / -FollowSecs 控制何时发现变化，不能让本地通知或库头探测提前触发。
+        $serverEnv['AIOS_WATCH_NATIVE_EVENTS'] = '0'
+        $serverEnv['AIOS_WATCH_HEADER_PROBE_SECS'] = '0'
         $serverEnv['AIOS_WATCH_POLL_SECS'] = [string]$WatchPollSecs
         $serverEnv['AIOS_WATCH_RECONCILE_SECS'] = '0'
     }
