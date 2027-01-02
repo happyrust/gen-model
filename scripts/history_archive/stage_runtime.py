@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -60,9 +61,13 @@ if __name__ == "__main__":
     parser.add_argument("--platform", required=True, choices=PLATFORMS)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--package-bin", type=Path, help="aios-database 所在目录，省略时只检查")
+    parser.add_argument("--json", action="store_true", help="输出已校验的运行库版本和归档格式")
     args = parser.parse_args()
     if args.package_bin:
         stage(args.source, args.package_bin, args.platform)
     else:
         verify(args.source, args.platform)
-    print(f"OK {args.platform} DuckDB {VERSION} + DuckLake")
+    if args.json:
+        print(json.dumps(dict(platform=args.platform, version=VERSION, schema_version=4)))
+    else:
+        print(f"OK {args.platform} DuckDB {VERSION} + DuckLake")

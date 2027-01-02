@@ -23,8 +23,16 @@ def run(*cmd, cwd=BASE, **env):
     subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, check=True)
 
 
-def checkout_sources():
-    pins = json.loads((STACK / "ci/release-inputs.json").read_text(encoding="utf-8"))["sources"]
+def release_sources(variant):
+    inputs = "release-inputs-hd.json" if variant == "hd" else "release-inputs.json"
+    pins = json.loads((STACK / "ci" / inputs).read_text(encoding="utf-8"))["sources"]
+    expected = "develop" if variant == "hd" else "hh-develop"
+    require(pins["rs-server"]["branch"] == expected, "Mismatched rs-server branch")
+    return pins
+
+
+def checkout_sources(variant):
+    pins = release_sources(variant)
     core = next(p["source"].split("#")[-1] for p in read_toml(ROOT / "Cargo.lock")["package"]
                 if p["name"] == "aios_core")
     require(pins["old-aios-core"]["commit"] == core, "old-aios-core pin differs from Cargo.lock")
@@ -39,13 +47,15 @@ def checkout_sources():
         run("git", "remote", "add", "origin", url, cwd=dest)
         if repo == "plant-ui":
             run("git", "sparse-checkout", "set", "web/public", cwd=dest)
-        ref = "refs/heads/hh-develop" if repo == "rs-server" else sha
+        ref = "refs/heads/" + pins[repo]["branch"] if repo == "rs-server" else sha
         fetch = ["git", "fetch", "--quiet", "--depth=1", "--no-tags"]
         if repo == "plant-ui":
             fetch.append("--filter=blob:none")
             run("git", "config", "remote.origin.promisor", "true", cwd=dest)
             run("git", "config", "remote.origin.partialclonefilter", "blob:none", cwd=dest)
         run(*fetch, "origin", ref, cwd=dest)
+        if repo == "rs-server":
+            run("git", "update-ref", "refs/remotes/origin/" + pins[repo]["branch"], sha, cwd=dest)
         run("git", "checkout", "--detach", "--quiet", "FETCH_HEAD", cwd=dest)
         require(revision(dest) == sha, f"Source revision differs from the release pin for {repo}")
         print(repo, sha)
@@ -80,7 +90,7 @@ def build_web():
             run(npm, "run", "build", cwd=directory, NODE_OPTIONS="--max-old-space-size=6144")
 
 
-def build_rust(work):
+def build_rust(work, variant):
     stable = dict(RUSTFLAGS="-C link-arg=/DEBUG:NONE", CARGO_PROFILE_DEV_DEBUG="0")
     dash = ROOT / "tools/deploy-dash"
     # Run outside gen-model so stable does not inherit its nightly flags.
@@ -92,7 +102,7 @@ def build_rust(work):
     for exe in ("deploy-dash.exe", "deploy-dash-agent.exe"):
         run(dash / "target/release" / exe, "--self-test", cwd=work)
     io = BASE / "vendor/e3d-io"
-    run("cargo", "+stable", "build", "--locked", "--bin", "e3d-descriptor", cwd=io, **stable)
+    run("cargo", f"+{NIGHTLY}" if variant == "hd" else "+stable", "build", "--locked", "--bin", "e3d-descriptor", cwd=io, **stable)
     shutil.copytree(io / "schema", work / "schema")
     schema = "schema/e3d31"
     (work / schema / "metadata").mkdir(exist_ok=True)
@@ -104,14 +114,17 @@ def build_rust(work):
     # LLVM for the model and the HTTP server can exhaust commit space if they overlap.
     options = dict(RUSTFLAGS="-Z threads=2 -C link-arg=/DEBUG:NONE",
                    CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_BUILD_JOBS="1")
-    features = ["-p", "aios-server", "--no-default-features", "--features", FEATURES]
+    features = ["-p", "aios-server", "--no-default-features", "--features",
+                FEATURES.replace("project_hh", "project_" + variant)]
     tree = subprocess.check_output(["cargo", f"+{NIGHTLY}", "tree", "--locked", "--offline",
                                     *features, "-e", "features", "-i", "aios_core"], cwd=ROOT,
                                    env={**os.environ, **options})
-    require(b'aios_core feature "project_hh"' in tree and b'aios_core feature "project_hd"' not in tree,
+    other = "hd" if variant == "hh" else "hh"
+    require(f'aios_core feature "project_{variant}"'.encode() in tree
+            and f'aios_core feature "project_{other}"'.encode() not in tree,
             "Unexpected model backend features")
     for repo, binary, flags in ((ROOT, "aios-database", features),
-                                (work / "rs-build", "rs-server", ["--no-default-features", "--features", "hh"])):
+                                (work / "rs-build", "rs-server", ["--no-default-features", "--features", variant])):
         # Keep just the executable between the two large builds on hosted runners.
         with tempfile.TemporaryDirectory(dir=work) as target:
             run("cargo", f"+{NIGHTLY}", "build", "--release", "--locked", "--offline",
@@ -131,9 +144,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("sources", "build"))
     parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("--variant", type=str.lower, choices=("hd", "hh"), default="hh")
     args = parser.parse_args()
+    if args.variant == "hd" and args.phase == "build":
+        require(os.environ.get("AIOS_HISTORY_RUNTIME_INPUT"), "Missing verified Windows history runtime")
     if args.phase == "sources":
-        checkout_sources()
+        checkout_sources(args.variant)
         return
     work = args.work.resolve()
     # Test fixtures and browser caches must not fall back to a system profile.
@@ -152,10 +168,10 @@ def main():
     run("pwsh", "-NoProfile", "-File", STACK / "tests/Run-StackTests.ps1",
         "-Nginx", work / "runtime/bin/nginx/nginx.exe")
     build_web()
-    build_rust(work)
+    build_rust(work, args.variant)
     run(sys.executable, "-B", STACK / "ci/pack_monitor.py", "--work", work, "--version",
         os.environ["MONITOR_VERSION"], "--commit", os.environ["GITHUB_SHA"],
-        "--rs-commit", os.environ["RS_SERVER_COMMIT"])
+        "--rs-commit", os.environ["RS_SERVER_COMMIT"], "--variant", args.variant)
 
 
 if __name__ == "__main__":

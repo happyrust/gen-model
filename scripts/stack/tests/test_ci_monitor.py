@@ -65,6 +65,14 @@ class ReleaseTests(unittest.TestCase):
             unpack_runtime(self.package, dest)
         self.assertEqual(set(names), {f.relative_to(dest).as_posix() for f in dest.rglob("*") if f.is_file()})
 
+    def test_hd_and_hh_choose_independent_source_sets(self):
+        from build_monitor import release_sources
+        hd, hh = release_sources("hd"), release_sources("hh")
+        self.assertEqual(hd["rs-server"]["branch"], "develop")
+        self.assertEqual(hd["plant-ui"]["branch"], "v2.0")
+        self.assertEqual(hh["rs-server"]["branch"], "hh-develop")
+        self.assertNotEqual(hd["rs-server"]["commit"], hh["rs-server"]["commit"])
+
     def test_backend_build_identity(self):
         info = dict(product="aios-database", profile="release", git_dirty=False,
                     target="x86_64-pc-windows-msvc", build_id="x", git_commit=COMMIT[:12])
