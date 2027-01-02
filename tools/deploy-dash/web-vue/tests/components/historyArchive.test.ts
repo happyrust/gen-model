@@ -225,3 +225,12 @@ describe('历史归档管理', () => {
     expect(store.status).toBeUndefined();
   });
 });
+
+it('初始化失败与未配置分开显示，原始异常不回显', async () => {
+  Object.assign(state, { enabled: false, configured: true, startup_error: 'DO_NOT_RENDER_INTERNAL_DETAIL' });
+  const w = await open();
+  expect(w.text()).toContain('历史归档启动失败');
+  expect(w.text()).not.toContain('DO_NOT_RENDER_INTERNAL_DETAIL');
+  expect(w.text()).not.toContain('尚未启用');
+  expect(useHistoryArchive().locked).toBe(true);
+});

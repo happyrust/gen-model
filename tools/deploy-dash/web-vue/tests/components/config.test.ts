@@ -345,3 +345,24 @@ describe('工程名锁', () => {
     expect(ctx.w.find('#cfg-state-rs_server').text()).not.toContain('应用本组');
   });
 });
+
+it('后端分组单独开关历史归档，旧代理不显示操作', async () => {
+  const { w, cfg } = show();
+  try {
+    const fleet = useFleetStore();
+    fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    answer = () => json({});
+    await cfg.loadConfig();
+    expect(w.text()).not.toContain('启用历史归档');
+    answer = () => json({ history_archive_enabled: false });
+    await cfg.loadConfig();
+    expect(w.get('#cfg-grp-backend').text()).toContain('启用历史归档');
+    answer = () => json({ history_archive_enabled: true });
+    await cfg.loadConfig();
+    expect(w.get('#cfg-grp-backend').text()).toContain('停用历史归档');
+  } finally {
+    answer = () => json({});
+    w.unmount();
+    vi.unstubAllGlobals();
+  }
+});

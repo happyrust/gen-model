@@ -47,7 +47,8 @@ const tasks = [...operations, 'compact', 'rebuild'] as const;
     </header>
     <p v-if="store.error" class="alert" role="alert">{{ store.error }} <span v-if="store.status">下方为上次读取的数据，操作已停用。</span></p>
     <template v-if="store.status">
-      <p v-if="store.status.offline || !store.status.enabled || store.status.read_only" class="note" role="status">{{ store.status.offline ? '当前服务仅供离线回放，归档任务不可用。' : !store.status.enabled ? '服务尚未启用历史归档，请检查归档目录和运行配置。' : store.status.maintenance_active ? '维护期间仅可查看，完成后自动刷新。' : '当前部署仅允许查看归档。' }}</p>
+      <p v-if="!store.status.enabled && (store.status.configured || store.status.startup_error)" class="alert" role="alert">历史归档启动失败，请核对运行库、工程身份、归档目录权限及可用空间。</p>
+      <p v-else-if="store.status.offline || !store.status.enabled || store.status.read_only" class="note" role="status">{{ store.status.offline ? '当前服务仅供离线回放，归档任务不可用。' : !store.status.enabled ? '服务尚未启用历史归档，请在设置页的后端分组启用。' : store.status.maintenance_active ? '维护期间仅可查看，完成后自动刷新。' : '当前部署仅允许查看归档。' }}</p>
       <template v-if="store.status.enabled || store.status.offline">
         <div class="panel-card">
           <header><h3>数据库</h3><span class="note">已启用 {{ counts.enabled }} / {{ store.databases.length }} 个库</span>

@@ -316,6 +316,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         backend_config: BackendConfigInfo { generated: be_work_dbopt.is_file(), drift: Vec::new() },
         fs: FsConfig::default(),
         rooms: rooms_from(section("backend"), &be_work_dbopt, root),
+        history_archive_enabled: Some(archive_env(t, ARCHIVE_DIR).is_some()),
         resources: None,
         resource_advice: None,
         // 锁没锁要对照登记表和代理管不管多个站点，由接口那一层填（`server.rs` 的 `h_config`）
@@ -576,6 +577,140 @@ fn backend_dbopt_path(parsed: &toml::Table, root: &Path) -> std::path::PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
         .unwrap_or_else(|| root.join("work/backend/DbOption.toml"))
+}
+
+const ARCHIVE_DIR: &str = "AIOS_HISTORY_ARCHIVE_DIR";
+const SAVED_ARCHIVE_DIR: &str = "history_archive_saved_dir";
+
+fn archive_env<'a>(t: &'a toml::Table, key: &str) -> Option<&'a str> {
+    let env = t.get("backend")?.get("env")?.as_table()?;
+    env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))?.1.as_str().filter(|s| !s.is_empty())
+}
+
+fn archive_target(root: &Path, t: &toml::Table) -> std::path::PathBuf {
+    archive_env(t, ARCHIVE_DIR)
+        .or_else(|| t.get("backend")?.get(SAVED_ARCHIVE_DIR)?.as_str().filter(|s| !s.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let raw = root.to_string_lossy();
+            Path::new(raw.strip_prefix(r"\\?\").unwrap_or(&raw)).join("data/history-archive")
+        })
+}
+
+fn checked_archive_dir(dir: &Path) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    if !dir.is_absolute() || dir.parent().is_none() || dir.components().any(|c| c == Component::ParentDir) {
+        return Err("历史归档需要独立的绝对目录".into());
+    }
+    let mut existing = dir;
+    for item in dir.ancestors() {
+        match std::fs::symlink_metadata(item) {
+            Ok(md) => {
+                #[cfg(windows)]
+                let link = std::os::windows::fs::MetadataExt::file_attributes(&md) & 0x400 != 0;
+                #[cfg(not(windows))]
+                let link = md.is_symlink();
+                if link || !md.is_dir() {
+                    return Err("归档目录不能是文件或目录联接".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existing = item.parent().ok_or("找不到归档目录所在卷")?;
+            }
+            Err(_) => return Err("无法检查站点归档目录权限".into()),
+        }
+    }
+    Ok(existing.to_path_buf())
+}
+
+pub(crate) fn check_archive_enable(root: &Path, install: &Path) -> Result<(), String> {
+    use crate::{sites, upgrade_store};
+    let config = read_toml_file(&root.join("stack.toml")).ok_or("请先配置本站点")?;
+    let dir = archive_target(root, &config);
+    let existing = checked_archive_dir(&dir)?;
+    let normal = |p: &Path| {
+        let name = p.to_string_lossy();
+        let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
+        std::path::PathBuf::from(if cfg!(windows) { name.to_lowercase() } else { name.to_owned() })
+    };
+    let target = normal(&dir);
+    let overlap = |p: &Path| target.starts_with(normal(p)) || normal(p).starts_with(&target);
+    let backend = config.get("backend").ok_or("请先配置模型服务")?;
+    let work = resolve_cfg_path(root, backend.get("work_dir").and_then(|s| s.as_str()).unwrap_or("work/backend"));
+    let assets = resolve_cfg_path(&work, archive_env(&config, "PLANT_ASSET_ROOT").unwrap_or("assets"));
+    let db = config.get("database").and_then(|d| d.get("data_dir")).and_then(|s| s.as_str()).unwrap_or("data/surreal");
+    if normal(root).starts_with(&target) || overlap(&assets) || overlap(&resolve_cfg_path(root, db))
+        || overlap(&work.join("direct-index")) || normal(&work).starts_with(&target)
+        || ["bin", "web", "www", "logs", "tmp", "run", "sites"].iter().any(|d| overlap(&root.join(d))) {
+        return Err("历史归档目录不能与站点程序、数据库或资产目录重叠".into());
+    }
+    let reg = sites::load_registry(install).map_err(|_| "无法核对其他站点的历史归档目录")?;
+    let roots = std::iter::once(install.to_path_buf()).chain(reg.sites.iter().map(|e| sites::site_root(install, &e.dir)));
+    for other in roots {
+        if normal(&other) == normal(root) { continue; }
+        let file = other.join("stack.toml");
+        if file.try_exists().map_err(|_| "无法核对其他站点的归档目录")? {
+            let t = read_toml_file(&file).ok_or("无法读取其他站点配置")?;
+            if overlap(&archive_target(&other, &t)) {
+                return Err("另一个站点已使用此归档目录，请为本站点选择独立目录".into());
+            }
+        }
+    }
+    if backend.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+        || archive_env(&config, "AIOS_STORE_MODE").is_some_and(|s| !s.eq_ignore_ascii_case("rocksdb")) {
+        return Err("仅持久 RocksDB 模型服务可开启历史归档".into());
+    }
+    let minimum: u64 = archive_env(&config, "AIOS_HISTORY_MIN_FREE_MIB").unwrap_or("4096").parse().map_err(|_| "归档保留容量配置无效")?;
+    if upgrade_store::disk_free_bytes(&existing) <= minimum.saturating_mul(1024 * 1024) {
+        return Err("归档目录所在卷空间不足或不可访问".into());
+    }
+    let exe = resolve_cfg_path(root, backend.get("exe").and_then(|s| s.as_str()).unwrap_or("bin/aios-database.exe"));
+    let runtime = match archive_env(&config, "AIOS_DUCKDB_DIR") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => exe.parent().ok_or("模型服务目录无效")?.join("duckdb"),
+    };
+    checked_archive_dir(&runtime)?;
+    let manifest = upgrade_store::installed_manifest(root).ok_or("未找到完整的历史归档运行库清单，请升级整站")?;
+    for name in ["duckdb.dll", "ducklake.duckdb_extension"] {
+        let path = runtime.join(name);
+        let rel = format!("bin/duckdb/{name}");
+        let entry = manifest.files.iter().find(|f| f.path == rel).ok_or("本站点未交付历史归档运行库，请升级整站")?;
+        upgrade_store::check_no_reparse(&runtime, name).map_err(|_| "归档运行库不能使用链接")?;
+        if !path.is_file() || entry.bytes == 0 || path.metadata().map(|m| m.len()).ok() != Some(entry.bytes)
+            || upgrade_store::file_sha256(&path).ok().as_ref() != Some(&entry.sha256) {
+            return Err("历史归档运行库缺失或与安装清单不一致".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn update_archive_toml(root: &Path, path: &Path, on: bool) -> Result<(), String> {
+    let source = std::fs::read_to_string(path).map_err(|_| "读取站点归档配置失败")?;
+    let source = source.trim_start_matches('\u{feff}');
+    let t: toml::Table = source.parse().map_err(|_| "站点配置无效")?;
+    if on == archive_env(&t, ARCHIVE_DIR).is_some() { return Ok(()); }
+    let target = archive_target(root, &t);
+    let raw = target.to_str().ok_or("历史归档目录编码无效")?;
+    let key = t.get("backend").and_then(|b| b.get("env")).and_then(|v| v.as_table())
+        .and_then(|env| env.keys().find(|k| k.eq_ignore_ascii_case(ARCHIVE_DIR)))
+        .map(String::as_str).unwrap_or(ARCHIVE_DIR);
+    let next = if on {
+        let existing = checked_archive_dir(&target)?;
+        let probe = existing.join(format!(".archive-write-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::File::create_new(&probe).map_err(|_| "历史归档目录不可写")?;
+        std::fs::remove_file(probe).map_err(|_| "历史归档目录不允许清理临时文件")?;
+        let next = remove_toml_section_key(source, "backend", SAVED_ARCHIVE_DIR);
+        set_toml_section_value(&next, "backend.env", key, &toml_quote_str(raw))
+    } else {
+        let next = remove_toml_section_key(source, "backend.env", key);
+        set_toml_section_value(&next, "backend", SAVED_ARCHIVE_DIR, &toml_quote_str(raw))
+    };
+    let parsed: toml::Table = next.parse().map_err(|_| "写入前校验历史归档设置失败")?;
+    if archive_env(&parsed, ARCHIVE_DIR).is_some() != on || archive_target(root, &parsed) != target {
+        return Err("历史归档设置冲突，未写入".into());
+    }
+    std::fs::write(path, next).map_err(|_| "保存历史归档设置失败".into())
 }
 
 const ROOM_AUDIT_KEY: &str = "room_audit";

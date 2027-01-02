@@ -22,7 +22,7 @@ export type Db = {
   coverage?: string; applied_sesno?: number; pending_apply?: number | null; reconcile_error?: string | null;
   gaps: number | null; bytes: number; enabled: boolean; state: string; error?: string | null;
 };
-type Status = { gaps_total?: number | null; generations?: Generation[]; maintenance_active?: boolean; read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
+type Status = { configured?: boolean; startup_error?: string | null; gaps_total?: number | null; generations?: Generation[]; maintenance_active?: boolean; read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
 export type Generation = {
   dbnum: number; generation: string; current: boolean; first_sesno: number; last_sesno: number;
   sessions: number; revision: string; sites: { refno: string; name: string; noun: string }[];

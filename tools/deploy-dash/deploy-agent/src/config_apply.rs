@@ -25,6 +25,7 @@ pub struct PreparedApply {
     pub merged_services: ServicesPortUpdate,
     pub merged_project: Option<ProjectForm>,
     pub checked_rooms: Option<CheckedRoomsRule>,
+    pub history_archive_enabled: Option<bool>,
     pub services_or_listen_or_rs_changed: bool,
     pub project_changed: bool,
     pub ports_changed: bool,
@@ -659,6 +660,23 @@ pub fn plan_config_apply(
         None
     };
 
+    let history_archive_enabled = req.history_archive_enabled
+        .filter(|&on| on != current.history_archive_enabled.unwrap_or(false));
+    if let Some(on) = history_archive_enabled {
+        if req.force {
+            return Err("切换历史归档不允许强制停止后端".into());
+        }
+        if !has_stack_toml || current.history_archive_enabled.is_none() {
+            return Err("请先完成站点配置，再切换历史归档".into());
+        }
+        if !changed_fields.is_empty() {
+            return Err("请单独应用历史归档设置".into());
+        }
+        record_change(&mut changed_fields, &mut affected_set, ImpactSpec {
+            key: "history_archive_enabled", label: if on { "启用历史归档" } else { "停用历史归档" },
+            group: "backend", services: &[SvcName::Backend],
+        });
+    }
     if !has_stack_toml && !changed_fields.is_empty() {
         services_or_listen_or_rs_changed = true;
     }
@@ -703,7 +721,7 @@ pub fn plan_config_apply(
         .collect();
 
     let rooms_hot_update = rooms_changed && !restart_set.contains(&SvcName::Backend) && stack.is_some_and(|s| s.backend_ok());
-    let needs_confirm = !restart_services.is_empty() || project_changed;
+    let needs_confirm = !restart_services.is_empty() || project_changed || history_archive_enabled.is_some();
 
     let summary = if changed_fields.is_empty() {
         "设置没有变化，无需保存或重启".to_string()
@@ -747,6 +765,7 @@ pub fn plan_config_apply(
         merged_services,
         merged_project,
         checked_rooms,
+        history_archive_enabled,
         services_or_listen_or_rs_changed,
         project_changed,
         ports_changed,
@@ -851,6 +870,9 @@ pub fn apply_config_files(
                     .map_err(|e| format!("从 stack.default.toml 初始化 stack.toml 失败: {e}"))?;
             }
         }
+        if let Some(on) = prepared.history_archive_enabled {
+            stackcfg::update_archive_toml(root, toml_path, on)?;
+        }
         if prepared.services_or_listen_or_rs_changed {
             stackcfg::update_services_toml_with_agent_port(toml_path, &prepared.merged_services, agent_port)?;
         } else if let Some(ref rooms) = prepared.checked_rooms {
@@ -869,6 +891,27 @@ pub fn apply_config_files(
         }
     }
     write_res
+}
+
+fn archive_status(port: u16) -> anyhow::Result<serde_json::Value> {
+    let (code, body) = tokio::runtime::Handle::try_current()?.block_on(crate::server::send_backend_json(
+        "GET", port, "/api/v1/history-archive/status", "", std::time::Duration::from_secs(10),
+    )).map_err(|_| anyhow::anyhow!("读取历史归档状态失败"))?;
+    anyhow::ensure!(code == 200, "当前后端不支持归档状态检查");
+    let status: serde_json::Value = serde_json::from_str(&body).map_err(|_| anyhow::anyhow!("无法识别历史归档状态"))?;
+    anyhow::ensure!(status["enabled"].is_boolean() && status["offline"] == false, "无法识别站点的在线归档状态");
+    Ok(status)
+}
+
+fn check_archive_idle(status: &serde_json::Value) -> anyhow::Result<()> {
+    let jobs = status["jobs"].as_array().ok_or_else(|| anyhow::anyhow!("无法核对历史归档任务"))?;
+    anyhow::ensure!(
+        status["maintenance_active"] != true && !jobs.iter().any(|j| {
+            !matches!(j["state"].as_str(), Some("paused" | "failed" | "cancelled" | "succeeded"))
+        }),
+        "历史归档仍在运行，请暂停采集或等待维护完成后再应用设置"
+    );
+    Ok(())
 }
 
 /// 执行「先停受影响运行服务 → 写入配置 → 拉起刚才停掉的服务」的选择性重启流程。
@@ -893,6 +936,14 @@ pub fn execute_selective_restart(
     let stop_order: Vec<SvcName> = start_order.iter().copied().rev().collect();
     let total = (stop_order.len() + 1 + start_order.len()) as u32;
     let mut done: u32 = 0;
+
+    let archive_snapshot = if prepared.history_archive_enabled.is_some() {
+        anyhow::ensure!(!force, "切换历史归档不能强制停止后端");
+        check_archive_idle(&archive_status(prepared.effective_ports[1])?)?;
+        Some(FileSnapshot::capture(toml_path.to_path_buf()).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
 
     if start_order.contains(&SvcName::Backend) && !force {
         on_log("[热更新] 要重启后端：先检查后端是否正在忙...");
@@ -944,10 +995,34 @@ pub fn execute_selective_restart(
     }
     done += 1;
 
-    for &svc in start_order {
+    for (index, &svc) in start_order.iter().enumerate() {
         on_progress(done, total, &format!("启动{}", svc.title()));
         on_log(&format!("[热更新] 启动受影响服务：{}...", svc.title()));
-        start_single_service(root, toml_path, svc, &mut on_log)?;
+        let result = start_single_service(root, toml_path, svc, &mut on_log).and_then(|()| {
+            if svc == SvcName::Backend && let Some(on) = prepared.history_archive_enabled {
+                let actual = archive_status(prepared.effective_ports[1])?;
+                anyhow::ensure!(
+                    actual["enabled"] == on && actual["startup_error"].is_null()
+                        && (actual["configured"].is_null() || actual["configured"] == on),
+                    "历史归档实际状态与配置不符"
+                );
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            if let Some(snap) = &archive_snapshot {
+                on_log("[热更新] 归档设置应用失败，正在恢复站点配置及原运行服务");
+                for &started in start_order[..=index].iter().rev() {
+                    stop_single_service(root, toml_path, started, false, &mut on_log)?;
+                }
+                snap.restore();
+                anyhow::ensure!(std::fs::read(toml_path).ok() == snap.bytes, "无法恢复站点配置，请核对站点");
+                for &prev in stopped.iter().rev() {
+                    start_single_service(root, toml_path, prev, &mut on_log)?;
+                }
+            }
+            return Err(e);
+        }
         done += 1;
     }
 
@@ -1315,6 +1390,106 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
+    fn archive_activation_is_site_local_and_checked_against_the_manifest() {
+        use crate::sites::{Registry, SiteEntry, save_registry};
+        let dir = std::env::temp_dir().join(format!("archive-check-{}", std::process::id()));
+        let site = dir.join("sites/other");
+        let runtime = dir.join("bin/duckdb");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        save_registry(&dir, &Registry {
+            sites: vec![SiteEntry { name:"other".into(), dir:"other".into(), ..Default::default() }],
+            ..Default::default()
+        }).unwrap();
+        let config = dir.join("stack.toml");
+        let source = "[backend]\nport=8022\n[backend.env]\nAIOS_HISTORY_MIN_FREE_MIB='0'\n";
+        std::fs::write(&config, source).unwrap();
+        let mut rows = Vec::new();
+        for name in ["duckdb.dll", "ducklake.duckdb_extension"] {
+            let f = runtime.join(name);
+            std::fs::write(&f, name).unwrap();
+            rows.push(serde_json::json!({"path":format!("bin/duckdb/{name}"), "bytes":name.len(),
+                "sha256":crate::upgrade_store::file_sha256(&f).unwrap()}));
+        }
+        let manifest = serde_json::json!({"name":"test","version":"1","files":rows});
+        std::fs::write(dir.join("release.json"), manifest.to_string()).unwrap();
+        let other = site.join("stack.toml");
+        std::fs::write(&other, "[backend]\nport=8122\n").unwrap();
+        stackcfg::check_archive_enable(&dir, &dir).unwrap();
+        assert!(!dir.join("data").exists());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), source);
+        stackcfg::update_archive_toml(&dir, &config, true).unwrap();
+        let archive = dir.join("data/history-archive");
+        let parsed = stackcfg::read_toml_file(&config).unwrap();
+        assert_eq!(parsed["backend"]["env"]["AIOS_HISTORY_ARCHIVE_DIR"].as_str(), archive.to_str());
+        assert!(stackcfg::read_toml_file(&other).unwrap()["backend"].get("env").is_none());
+        stackcfg::update_archive_toml(&dir, &config, false).unwrap();
+        std::fs::write(&other, format!("[backend.env]\nAIOS_HISTORY_ARCHIVE_DIR = '{}'\n", archive.display())).unwrap();
+        assert!(stackcfg::check_archive_enable(&dir, &dir).unwrap_err().contains("另一个站点"));
+        std::fs::write(&other, "[backend]\nport=8122\n").unwrap();
+        std::fs::write(runtime.join("duckdb.dll"), "bad").unwrap();
+        assert!(stackcfg::check_archive_enable(&dir, &dir).unwrap_err().contains("运行库"));
+        std::fs::write(&config, format!("{source}AIOS_STORE_MODE='mem'\n")).unwrap();
+        assert!(stackcfg::check_archive_enable(&dir, &dir).unwrap_err().contains("RocksDB"));
+        std::fs::write(&config, "[backend]\nhistory_archive_saved_dir='relative-dir'\n").unwrap();
+        assert!(stackcfg::check_archive_enable(&dir, &dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_unknown_running_and_maintaining_are_not_idle() {
+        use serde_json::json;
+        for state in ["running", "queued", "unexpected"] {
+            assert!(check_archive_idle(&json!({"jobs":[{"state":state}]})).is_err());
+        }
+        assert!(check_archive_idle(&json!({"maintenance_active":true,"jobs":[]})).is_err());
+        assert!(check_archive_idle(&json!({"maintenance_active":false,"jobs":[{"state":"paused"}]})).is_ok());
+        assert!(check_archive_idle(&json!({})).is_err());
+    }
+
+    #[test]
+    fn archive_preview_restart_and_preserve_on_omission() {
+        let current = sample_config();
+        let running = all_running_stack();
+        let req: ConfigApplyRequest = serde_json::from_str(r#"{"history_archive_enabled":true}"#).unwrap();
+        let prep = plan_config_apply(&current, Some(&running), &req, None, &[], true).unwrap();
+        assert_eq!(prep.plan.restart_services, [SvcName::Backend, SvcName::RsServer]);
+        assert_eq!(prep.plan.unaffected_running, [SvcName::Database, SvcName::Frontend]);
+        assert!(prep.plan.needs_confirm);
+        let forced = ConfigApplyRequest { force: true, ..req.clone() };
+        assert!(plan_config_apply(&current, Some(&running), &forced, None, &[], true).is_err());
+        let dir = std::env::temp_dir().join(format!("archive-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stack.toml");
+        let archive = dir.join("旧归档");
+        let src = format!("[backend]\nport=8022\n[backend.env]\nAIOS_HISTORY_ARCHIVE_DIR = '{}'\nUNCHANGED = 'keep'\n",archive.display());
+        std::fs::write(&path, &src).unwrap();
+        let config = || stackcfg::summary(&path, &dir, None, &[], "1");
+        let cur = config();
+        assert_eq!(serde_json::to_value(&cur).unwrap()["history_archive_enabled"], true);
+        assert!(!serde_json::to_string(&cur).unwrap().contains("旧归档"));
+        for patch in [ConfigApplyRequest::default(), req] {
+            let p = plan_config_apply(&cur, Some(&running), &patch, None, &[], true).unwrap();
+            assert!(p.plan.changed_fields.is_empty());
+            apply_config_files(&dir, &path, &p, None).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+        }
+        let disable: ConfigApplyRequest = serde_json::from_str(r#"{"history_archive_enabled":false}"#).unwrap();
+        let p = plan_config_apply(&cur, None, &disable, None, &[], true).unwrap();
+        apply_config_files(&dir, &path, &p, None).unwrap();
+        let t = stackcfg::read_toml_file(&path).unwrap();
+        assert_eq!(t["backend"]["env"]["UNCHANGED"].as_str(), Some("keep"));
+        assert!(t["backend"]["env"].get("AIOS_HISTORY_ARCHIVE_DIR").is_none());
+        assert_eq!(t["backend"]["history_archive_saved_dir"].as_str(), archive.to_str());
+        assert_eq!(serde_json::to_value(config()).unwrap()["history_archive_enabled"], false);
+        stackcfg::update_archive_toml(&dir, &path, true).unwrap();
+        let t = stackcfg::read_toml_file(&path).unwrap();
+        assert_eq!(t["backend"]["env"]["AIOS_HISTORY_ARCHIVE_DIR"].as_str(), archive.to_str());
+        assert!(t["backend"].get("history_archive_saved_dir").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn resource_preview_only_restarts_changed_services_and_dependents() {
         let mut config = sample_config();
         config.resources = Some(proto::ResourceSettings {database_memory_limit_mb:Some(2048), ..Default::default()});
@@ -1380,6 +1555,7 @@ mod tests {
                 name_rule: Some("^[A-Z]\\d{3}$".into()),
             },
             project_name_locked: false,
+            history_archive_enabled: Some(false),
         }
     }
 

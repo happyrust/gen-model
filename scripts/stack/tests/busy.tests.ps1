@@ -86,3 +86,20 @@ Test '库里的版本记录写没写上：跟着报出来（down 在后端忙的
     $b = Get-BusyWith '{"status":"ok"}' '{"rows":[]}' '{"tasks":[]}'
     Assert-True (-not $b.NoRecord) '后端还没核对过库版本（健康检查里没有这一节）：不标'
 }
+
+Test '启用历史归档时，维护和运行态保护写入，暂停允许停机，查询失败不能判断为空闲' {
+    $cfg = @{ Backend = @{ Port = 51022; Env = @{ AIOS_HISTORY_ARCHIVE_DIR = $script:TestTemp } } }
+    [void](Get-BusyWith $healthIdle '{"rows":[]}' '{"tasks":[]}')
+    $route = '/api/v1/history-archive/status'
+    foreach ($data in @('{"enabled":true,"offline":false,"jobs":[{"state":"running"}]}',
+                         '{"enabled":true,"offline":false,"maintenance_active":true,"jobs":[]}')) {
+        $script:BusyReplies[$route] = $data
+        $b = Get-BackendBusy $cfg
+        Assert-True ($b.Known -and $b.Busy -and ($b.Reasons -match '历史归档')) '忙碌状态'
+    }
+    $script:BusyReplies[$route] = '{"enabled":true,"offline":false,"jobs":[{"state":"paused"}]}'
+    $b = Get-BackendBusy $cfg
+    Assert-True ($b.Known -and !$b.Busy) '已暂停'
+    $script:BusyReplies[$route] = $null
+    Assert-True (!(Get-BackendBusy $cfg).Known) '读不到状态'
+}
