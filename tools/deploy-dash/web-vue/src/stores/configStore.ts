@@ -21,7 +21,7 @@ import { useUiStore } from './uiStore';
 
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
 export const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
-export type ConfigApplyScope = 'resources' | 'all' | 'general' | 'database' | 'backend' | 'rs_server' | 'frontend';
+export type ConfigApplyScope = 'history' | 'resources' | 'all' | 'general' | 'database' | 'backend' | 'rs_server' | 'frontend';
 
 /** 设置页上各栏在动手那一刻的值（契约 C10：从页面上读）。下拉框是选中的 value */
 export interface ConfigForm {
@@ -119,6 +119,7 @@ export const useConfigStore = defineStore('config', () => {
     return resources.refresh(n => api('/v1/config?simultaneous_sites=' + n + '&database_host=' + encodeURIComponent(host)));
   }
   const guardCfg = shallowRef<ApiData | null>(null);
+  const historyEnabled = ref<boolean>();
   // 读到设置时摆的几样
   const lockBanner = ref({ shown: false, text: '' });
   const drift = shallowRef<{ key: string; want: string; have: string }[]>([]);
@@ -213,8 +214,10 @@ export const useConfigStore = defineStore('config', () => {
     let loaded: () => void = () => {};
     const mine = new Promise<void>((resolve) => { loaded = resolve; });
     loading = mine;
+    historyEnabled.value = undefined;
     try {
       const res = await api('/v1/config');
+      if (loading === mine && typeof res.history_archive_enabled === 'boolean') historyEnabled.value = res.history_archive_enabled;
       const p = res.project || {};
       const svcs: Record<string, unknown> = {};
       for (const s of res.services || []) svcs[s.name] = s.port;
@@ -485,6 +488,11 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   function buildApplyPayload(scope: ConfigApplyScope): { payload: Record<string, unknown>; clashProbe: Record<string, unknown> | null; err: string } {
+    if (scope === 'history') {
+      const current = historyEnabled.value;
+      return { payload: { history_archive_enabled: !current }, clashProbe: null,
+        err: canHotApply.value && current !== undefined ? '' : '请重新读取站点设置。' };
+    }
     const rooms = useRoomsStore();
     const proj = readConfigForm();
     const svcs = readServicesForm();
@@ -567,6 +575,12 @@ export const useConfigStore = defineStore('config', () => {
     if (saving.value) return;
     const ep = fleet.epoch;
     const built = buildApplyPayload(scope);
+    async function checkHistory() {
+      const current = await api('/v1/config');
+      if (fleet.epoch !== ep) return;
+      historyEnabled.value = typeof current.history_archive_enabled === 'boolean' ? current.history_archive_enabled : undefined;
+      if (historyEnabled.value !== built.payload.history_archive_enabled) throw new Error('归档设置未生效，请重新读取。');
+    }
     if (built.err) {
       setMsg('form-msg field-msg err', built.err);
       return;
@@ -588,6 +602,10 @@ export const useConfigStore = defineStore('config', () => {
       });
       if (fleet.epoch !== ep) return;
       if (preview.mode === 'no_change') {
+        if (scope === 'history') {
+          await checkHistory();
+          if (fleet.epoch !== ep) return;
+        }
         setMsg('form-msg', preview.message || '设置没有变化，无需保存或重启');
         return;
       }
@@ -618,7 +636,7 @@ export const useConfigStore = defineStore('config', () => {
       } catch (e) {
         if (isStale(e) || fleet.epoch !== ep) return;
         const job = (e as Error & { job?: ApiData }).job;
-        if (job && job.exit_code === 6) {
+        if (scope !== 'history' && job && job.exit_code === 6) {
           const busyDetail = Array.isArray(job.busy_reasons) && job.busy_reasons.length
             ? job.busy_reasons.join('；')
             : String(job.message || (e as Error).message || '后端接口无应答或正在忙');
@@ -639,6 +657,10 @@ export const useConfigStore = defineStore('config', () => {
           throw e;
         }
       }
+      if (scope === 'history') {
+        await checkHistory();
+        if (fleet.epoch !== ep) return;
+      }
       const actualRestartList: string[] = Array.isArray(applied.plan?.restart_services) ? applied.plan.restart_services : restartList;
       const actualRestartTitles = actualRestartList.map(svcTitle).join('、');
       const okMsg = actualRestartList.length
@@ -646,7 +668,7 @@ export const useConfigStore = defineStore('config', () => {
         : String(applied.message || plan.summary || '设置已应用');
       setMsg('form-msg field-msg ok', okMsg);
       void status.refreshNow();
-      void loadConfig(true);
+      if (scope !== 'history') void loadConfig(true);
     } catch (e) {
       if (isStale(e) || fleet.epoch !== ep) return;
       setMsg('form-msg field-msg err', '应用失败: ' + (e as Error).message);
@@ -662,7 +684,7 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   return {
-    resourceState: resources.state, refreshResources,
+    resourceState: resources.state, refreshResources, historyEnabled,
     fill, versions, passPlaceholder, platUkeyPlaceholder, puhuaPassPlaceholder, rsMysqlPassPlaceholder,
     nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText, canHotApply,
     registerForm, registerLayout, isLoading, loadConfig, gotoConfigGroup, readConfigForm, readServicesForm, sitePortsClashNow,

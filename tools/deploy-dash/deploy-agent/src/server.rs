@@ -4528,6 +4528,7 @@ async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response
         let mut cfg = stackcfg::summary(&path, &st.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
         // 和写工程参数时用的是同一个判断：这里说锁了，换工程名的请求就会被拒绝
         cfg.project_name_locked = project_name_locked(&s, &st);
+        if !cfg!(windows) || st.read_only || st.mock { cfg.history_archive_enabled = None; }
         if let Some(input) = input {
             let (settings, advice) = input.compute(&st.root, false);
             cfg.resources = Some(settings);
@@ -4805,6 +4806,9 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
     };
     let agent_port = sh.listen_addr().port();
     let toml_path = site_paths::stack_toml(&site.root);
+    if body.history_archive_enabled.is_some() && (!cfg!(windows) || site.mock) {
+        return err(501, code::NOT_SUPPORTED, "此站点不支持切换历史归档");
+    }
 
     if let Some(resources) = &body.resources {
         if !resource_capable(site) { return err(501, code::NOT_SUPPORTED, RESOURCE_UNSUPPORTED); }
@@ -4829,6 +4833,9 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
             let has_toml = tp.is_file();
             let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
                 .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+            if prep.history_archive_enabled == Some(true) {
+                stackcfg::check_archive_enable(&me.root, &s.cfg.root).map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+            }
             check_apply_site_constraints(&s, &me, &prep).map_err(|e| {
                 let (st, c) = site_refusal(&e);
                 (st, c, change_refusal_message(&e))
@@ -4870,6 +4877,9 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
         let has_toml = tp.is_file();
         let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
             .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+        if prep.history_archive_enabled == Some(true) {
+            stackcfg::check_archive_enable(&me.root, &s.cfg.root).map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+        }
         check_apply_site_constraints(&s, &me, &prep).map_err(|e| {
             let (st, c) = site_refusal(&e);
             (st, c, change_refusal_message(&e))

@@ -42,6 +42,8 @@ pub struct AgentInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_archive_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::ResourceSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_advice: Option<crate::ResourceAdvice>,
@@ -669,6 +671,8 @@ pub struct RoomsRulePatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_archive_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::ResourceSettings>,
     pub database: Option<u16>,

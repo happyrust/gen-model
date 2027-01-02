@@ -224,3 +224,16 @@ mysql_password = "mypass-sample"
     Assert-ConfigError ($text.Replace('mysql_port = "3307"', 'mysql_port = 3307')) '带引号的字符串' '[rs_server] mysql_port 类型不对'
     Assert-ConfigError ($text.Replace('plat_url = "  http://plat.example.invalid:8080/  "', 'plat_url = 123')) '带引号的字符串' '[rs_server] plat_url 类型不对'
 }
+
+Test '历史归档仅随模型后端注入，停用后的保留目录不注入' {
+    $dir = Join-Path $script:TestTemp '历史 归档'
+    $literal = $dir.Replace('\','/')
+    $file = Join-Path $script:TestTemp 'archive-site.toml'
+    [IO.File]::WriteAllText($file, ($script:CfgBase + ('{0}[backend.env]{0}AIOS_HISTORY_ARCHIVE_DIR = "{1}"{0}' -f [Environment]::NewLine, $literal)), $script:TestUtf8)
+    $cfg = Get-StackConfig $file
+    Assert-Equal $literal (Get-ServiceSpec $cfg 'backend').Env['AIOS_HISTORY_ARCHIVE_DIR'] '模型后端'
+    Assert-True (!(Get-ServiceSpec $cfg 'database').Env['AIOS_HISTORY_ARCHIVE_DIR']) '数据库不继承'
+    $off = $script:CfgBase.Replace('[backend]', ('[backend]{0}history_archive_saved_dir = "{1}"' -f [Environment]::NewLine, $literal))
+    [IO.File]::WriteAllText($file, $off, $script:TestUtf8)
+    Assert-True (!(Get-ServiceSpec (Get-StackConfig $file) 'backend').Env['AIOS_HISTORY_ARCHIVE_DIR']) '停用时不注入'
+}

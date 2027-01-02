@@ -789,3 +789,34 @@ describe('按需热更新（applyConfig -> POST /v1/config/apply）', () => {
     expect(writes).toHaveLength(1);
   });
 });
+
+describe('独立切换站点历史归档', () => {
+  it('预览和确认只带归档开关，不改其它表单；支持在确认时取消', async () => {
+    const { cfg, fleet, ui } = open();
+    fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    cfg.registerForm(() => formOf({ name: '临时编辑', port_be: '9100' }));
+    script['GET /v1/config'] = { history_archive_enabled: false };
+    await cfg.loadConfig();
+    const send: Data[] = [];
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const body = JSON.parse(String(o.body));
+      send.push(body);
+      if (!body.dry_run) script['GET /v1/config'] = { history_archive_enabled: body.history_archive_enabled };
+      return { mode: 'saved_stopped', plan: { changed_fields: [{ key: 'history_archive_enabled', label: '启用历史归档' }] } };
+    };
+    vi.mocked(ui.askConfirm).mockResolvedValueOnce(false);
+    await cfg.applyConfig('history');
+    expect(send).toEqual([{ history_archive_enabled: true, dry_run: true }]);
+    await cfg.applyConfig('history');
+    expect(send[2]).toEqual({ history_archive_enabled: true, dry_run: false, confirm: true, force: false, note: 'web-hot-apply-history' });
+    expect(cfg.historyEnabled).toBe(true);
+    await cfg.applyConfig('history');
+    expect(send[3]).toEqual({ history_archive_enabled: false, dry_run: true });
+  });
+  it('旧代理未提供开关时不发送写入', async () => {
+    const { cfg } = open();
+    await cfg.loadConfig();
+    await cfg.applyConfig('history');
+    expect(calls).not.toContain('POST /v1/config/apply');
+  });
+});

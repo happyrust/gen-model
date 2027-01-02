@@ -16,6 +16,7 @@ async fn archive_is_private_on_open_agents_and_rejects_invalid_writes() {
     ] {
         assert_eq!(call(addr, "GET", path, None, None, None).await.status, 401);
     }
+    assert_eq!(call(addr, "POST", "/v1/config/apply", None, Some(r#"{"history_archive_enabled":true}"#), None).await.status, 401);
     let jobs = "/v1/history-archive/jobs";
     let submit = r#"{"dbnum":8000,"action":"initialize"}"#;
     assert_eq!(
@@ -82,6 +83,7 @@ async fn archive_denies_commands_on_read_only_agent() {
     script.push(BackendEvent::Snapshot(Box::new(stack_state(true))));
     wait_ready(h.local_addr()).await;
     for (url, body) in [
+        ("/v1/config/apply", r#"{"history_archive_enabled":true}"#),
         (
             "/v1/history-archive/jobs",
             r#"{"dbnum":8000,"action":"rebuild"}"#,
@@ -236,5 +238,56 @@ async fn archive_proxies_only_to_site_backend_and_records_operator() {
     assert_eq!(rows[1]["args"]["job_id"], "batch-1");
     assert_eq!(rows[2]["result"], "rejected");
     assert!(!audit.contains(TOKEN));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_config_previews_and_applies_for_stopped_site() {
+    let root = temp_root("archive-config");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    let mut stopped = stack_state(false);
+    for svc in &mut stopped.services {
+        svc.state = SvcState::Stopped;
+        svc.pid = 0;
+    }
+    script.push(BackendEvent::Snapshot(Box::new(stopped)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let path = root.join("stack.toml");
+    let cfg = "[backend]\nport=8022\n[backend.env]\nAIOS_HISTORY_MIN_FREE_MIB='0'\n";
+    std::fs::write(&path, cfg).unwrap();
+    let route = "/v1/config/apply";
+    let enable = r#"{"history_archive_enabled":true,"dry_run":true}"#;
+    let get_cfg = || get(addr, "/v1/config");
+    assert_eq!(get_cfg().await.json::<Value>()["history_archive_enabled"], false);
+    assert_eq!(post(addr, route, enable).await.status, 400);
+    let runtime = root.join("bin/duckdb");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let mut files = Vec::new();
+    for name in ["duckdb.dll", "ducklake.duckdb_extension"] {
+        let file = runtime.join(name);
+        std::fs::write(&file, name).unwrap();
+        files.push(json!({"path":format!("bin/duckdb/{name}"),"bytes":name.len(),
+            "sha256":deploy_agent::upgrade_store::file_sha256(&file).unwrap()}));
+    }
+    std::fs::write(root.join("release.json"), json!({"name":"test","version":"1","files":files}).to_string()).unwrap();
+    let dry = post(addr, route, enable).await;
+    assert_eq!(dry.status, 200, "{}", dry.body);
+    assert_eq!(dry.json::<Value>()["plan"]["restart_services"], json!([]));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), cfg);
+    assert_eq!(post(addr, route, r#"{"history_archive_enabled":true}"#).await.status, 409);
+    let apply = r#"{"history_archive_enabled":true,"confirm":true}"#;
+    assert_eq!(post(addr, route, apply).await.status, 200);
+    let current = get_cfg().await.json::<Value>();
+    assert_eq!(current["history_archive_enabled"], true);
+    assert!(!current.to_string().contains("history-archive"));
+    let unchanged = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(post(addr, route, apply).await.json::<Value>()["mode"], "no_change");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unchanged);
+    assert_eq!(post(addr, route, r#"{"history_archive_enabled":false,"confirm":true}"#).await.status, 200);
+    assert_eq!(get_cfg().await.json::<Value>()["history_archive_enabled"], false);
+    assert!(!root.join("data/history-archive").exists());
+    h.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
