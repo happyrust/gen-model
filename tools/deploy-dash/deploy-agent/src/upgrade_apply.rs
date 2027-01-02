@@ -43,6 +43,8 @@ pub struct JournalLine {
     /// 旧格式没有此字段；新的日志可以区分队列状态未知和确认未暂停。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_state_known: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::upgrade_archive::Checkpoint>,
     /// 网页热更新不应在中断恢复时把整套服务停一遍；旧格式按保守策略处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_stop: Option<bool>,

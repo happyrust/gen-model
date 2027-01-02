@@ -893,7 +893,7 @@ pub fn apply_config_files(
     write_res
 }
 
-fn archive_status(port: u16) -> anyhow::Result<serde_json::Value> {
+pub(crate) fn archive_status(port: u16) -> anyhow::Result<serde_json::Value> {
     let (code, body) = tokio::runtime::Handle::try_current()?.block_on(crate::server::send_backend_json(
         "GET", port, "/api/v1/history-archive/status", "", std::time::Duration::from_secs(10),
     )).map_err(|_| anyhow::anyhow!("读取历史归档状态失败"))?;
@@ -903,7 +903,7 @@ fn archive_status(port: u16) -> anyhow::Result<serde_json::Value> {
     Ok(status)
 }
 
-fn check_archive_idle(status: &serde_json::Value) -> anyhow::Result<()> {
+pub(crate) fn check_archive_idle(status: &serde_json::Value) -> anyhow::Result<()> {
     let jobs = status["jobs"].as_array().ok_or_else(|| anyhow::anyhow!("无法核对历史归档任务"))?;
     anyhow::ensure!(
         status["maintenance_active"] != true && !jobs.iter().any(|j| {
@@ -1431,7 +1431,7 @@ mod tests {
         assert!(stackcfg::check_archive_enable(&dir, &dir).unwrap_err().contains("运行库"));
         std::fs::write(&config, format!("{source}AIOS_STORE_MODE='mem'\n")).unwrap();
         assert!(stackcfg::check_archive_enable(&dir, &dir).unwrap_err().contains("RocksDB"));
-        std::fs::write(&config, "[backend]\nhistory_archive_saved_dir='relative-dir'\n").unwrap();
+        std::fs::write(&config, "[backend.env]\nAIOS_HISTORY_SAVED_DIR='relative-dir'\n").unwrap();
         assert!(stackcfg::check_archive_enable(&dir, &dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1480,12 +1480,12 @@ mod tests {
         let t = stackcfg::read_toml_file(&path).unwrap();
         assert_eq!(t["backend"]["env"]["UNCHANGED"].as_str(), Some("keep"));
         assert!(t["backend"]["env"].get("AIOS_HISTORY_ARCHIVE_DIR").is_none());
-        assert_eq!(t["backend"]["history_archive_saved_dir"].as_str(), archive.to_str());
+        assert_eq!(t["backend"]["env"]["AIOS_HISTORY_SAVED_DIR"].as_str(), archive.to_str());
         assert_eq!(serde_json::to_value(config()).unwrap()["history_archive_enabled"], false);
         stackcfg::update_archive_toml(&dir, &path, true).unwrap();
         let t = stackcfg::read_toml_file(&path).unwrap();
         assert_eq!(t["backend"]["env"]["AIOS_HISTORY_ARCHIVE_DIR"].as_str(), archive.to_str());
-        assert!(t["backend"].get("history_archive_saved_dir").is_none());
+        assert!(t["backend"]["env"].get("AIOS_HISTORY_SAVED_DIR").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

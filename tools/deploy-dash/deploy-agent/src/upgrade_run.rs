@@ -17,6 +17,7 @@ use crate::backend::StackState;
 use crate::stack_cli;
 use crate::upgrade_apply::{self as apply, Applied, JournalLine};
 use crate::upgrade_store as store;
+use crate::upgrade_archive::{self, Checkpoint};
 
 /// 一次应用的输入。
 #[derive(Clone, Debug)]
@@ -69,6 +70,12 @@ pub trait Env {
     /// 后端手上有没有活：和 `stack down` 停后端之前问的是同一句。问不了（没有 `stack.ps1`、脚本出错）是 `None`，只看快照。
     fn backend_busy(&self) -> Option<stack_cli::BusyCheck> {
         None
+    }
+    fn archive(&self, idle: bool) -> Result<Checkpoint, String> {
+        let state = self.snapshot().ok_or("无法取得站点状态")?;
+        let backend = state.services.iter().find(|s| s.svc == proto::SvcName::Backend && s.enabled
+            && s.state == proto::SvcState::Ok && s.ours && s.port != 0).ok_or("归档后端未就绪")?;
+        Checkpoint::read(backend.port, idle)
     }
     /// 关 / 开增量同步。返回有没有成功（拿不到后端时 `None`）。
     fn set_increments(&self, on: bool) -> Option<bool>;
@@ -164,6 +171,11 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
     if needs_stop && services_running && snap0.services.iter().any(|s| s.enabled && s.state == proto::SvcState::Stopped && s.pid == 0) {
         return refuse("启用的服务只有部分在运行；整包操作无法原样恢复这组服务。请先明确全部启动或全部停止，未改文件");
     }
+    if let Some(manifest) = p.manifest.as_ref()
+        && let Err(why) = upgrade_archive::check_files(&p.root, manifest, &decision)
+    {
+        return refuse(&why);
+    }
     if p.kind == proto::JobKindName::Upgrade && decision.nothing_to_do() {
         let msg = "没有要换的文件：这一版和装的一样".to_string();
         say(env, &mut lines, msg.clone());
@@ -198,6 +210,30 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
         return refuse("仍有未收尾的升降级日志；请先恢复或核对，不覆盖备份");
     }
 
+    let archive = match upgrade_archive::configured(&p.root) {
+        Err(why) => return refuse(&why),
+        Ok(true) if needs_stop => {
+            if !services_running {
+                return refuse("请先启动站点以核对归档，或先明确关闭归档再离线操作");
+            }
+            if let Some(target) = &rollback_target {
+                let backup = target.backup_dir();
+                if backup.join("release.json").exists()
+                    && !store::installed_manifest(&backup).is_some_and(|m|
+                        m.files.iter().any(|f| f.path == "bin/duckdb/duckdb.dll")
+                        && m.files.iter().any(|f| f.path == "bin/duckdb/ducklake.duckdb_extension"))
+                {
+                    return refuse("旧包没有可核实的归档运行库，请先停用历史归档再回退");
+                }
+            }
+            match env.archive(true) {
+                Ok(before) => Some(before),
+                Err(why) => return refuse(&why),
+            }
+        }
+        Ok(_) => None,
+    };
+
     // 应用目录
     let seq = apply::next_seq(&p.root);
     let applied_id = format!("{seq:04}-{}", p.session);
@@ -218,6 +254,7 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
         queue_paused: queue_paused.unwrap_or(false),
         queue_state_known: Some(queue_paused.is_some()),
         needs_stop: Some(needs_stop),
+        archive: archive.clone(),
         ..Default::default()
     };
     journal_begin.at = started_at.clone();
@@ -280,6 +317,14 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
                 &["down", "-Force"]
             }
         };
+
+        if let Some(before) = &archive
+            && let Err(why) = env.archive(true).and_then(|now| before.verify(&now))
+        {
+            restore_increments(env, queue_paused);
+            let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: why.clone(), ..Default::default() });
+            return refuse(&why);
+        }
 
         // ── 3. 停 ──
         let stop_began = Instant::now();
@@ -369,7 +414,8 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
             }
             let mut recover_ok = errs.is_empty();
             if recover_ok && services_running {
-                recover_ok = restart_and_check(p, env, &mut lines) && restore_increments(env, queue_paused);
+                recover_ok = restart_and_check(p, env, &mut lines)
+                    && verify_recovery(&applied, env, &mut lines) && restore_increments(env, queue_paused);
             }
             if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() }) {
                 recover_ok = false;
@@ -438,7 +484,14 @@ fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std
     }
 
     // ── 6. 检查 ──
-    match check_services(p, env, needs_stop && services_running) {
+    let mut check = check_services(p, env, needs_stop && services_running);
+    if let Some(before) = &archive
+        && !matches!(check, Check::Unhealthy(_))
+        && let Err(why) = env.archive(false).and_then(|now| before.verify(&now))
+    {
+        check = Check::Unhealthy(why);
+    }
+    match check {
         Check::Ok => {}
         Check::Unhealthy(why) => {
             let msg = format!("检查没过：{why}");
@@ -649,13 +702,22 @@ fn rollback_and_report(
 ) -> Outcome {
     env.line(&why);
     lines.push(why.clone());
-    env.quiesce_broker();
-    let (restored, errs) = apply::rollback(&p.root, &applied);
-    env.resume_broker();
     let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: why.clone(), ..Default::default() });
+    // Windows keeps the loaded backend and DLL open. Never swap underneath the new writer.
+    let archive = applied.read().first().is_some_and(|j| j.archive.is_some());
+    let safe = !archive || !services_running || env.stack(&["down"], &mut |l| env.line(l)).is_ok_and(|r| r.ok());
+    let (restored, errs) = if safe {
+        env.quiesce_broker();
+        let result = apply::rollback(&p.root, &applied);
+        env.resume_broker();
+        result
+    } else {
+        (0, vec!["无法安全停止归档站点，保留日志与备份，未替换运行中的程序".into()])
+    };
     let mut recover_ok = errs.is_empty();
     if recover_ok && services_running {
-        recover_ok = restart_and_check(p, env, lines) && restore_increments(env, queue_paused);
+        recover_ok = restart_and_check(p, env, lines)
+            && verify_recovery(&applied, env, lines) && restore_increments(env, queue_paused);
     }
     if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() }) {
         recover_ok = false;
@@ -677,6 +739,18 @@ fn rollback_and_report(
         env.line(&format!("写升级历史失败：{e}"));
     }
     Outcome { report, lines: lines.clone(), cancelled: false }
+}
+
+fn verify_recovery(applied: &Applied, env: &dyn Env, lines: &mut Vec<String>) -> bool {
+    let Some(first) = applied.read().into_iter().next() else { return false };
+    let Some(before) = first.archive else { return true };
+    match env.archive(false).and_then(|now| before.verify(&now)) {
+        Ok(()) => true,
+        Err(error) => {
+            lines.push(format!("回退后归档未恢复：{error}"));
+            false
+        }
+    }
 }
 
 /// 把服务拉起来再检查一遍（换回之后用）。返回成没成。
@@ -932,6 +1006,9 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
         if !first.services_running || first.needs_stop == Some(false) { return Ok(()) }
         let mut lines = Vec::new();
         start_and_check(plan, env, &mut lines, true)?;
+        if let Some(before) = &first.archive {
+            before.verify(&env.archive(false)?)?;
+        }
         let paused = (first.queue_state_known != Some(false)).then_some(first.queue_paused);
         if !restore_increments(env, paused) { return Err("不能确认恢复原有增量队列状态".into()) }
         Ok(())
@@ -1111,6 +1188,7 @@ mod tests {
         /// `backend_busy` 依次的回答，最后一个一直重复；空 = 问不了（`None`）。
         busy: RefCell<Vec<Option<stack_cli::BusyCheck>>>,
         /// `down` 的输出行；空就是一行 `fake stack down`。
+        archive_results: RefCell<Vec<Result<Checkpoint, String>>>,
         down_lines: Vec<String>,
     }
 
@@ -1125,12 +1203,18 @@ mod tests {
                 stack_calls: RefCell::new(Vec::new()),
                 cancelled: RefCell::new(false),
                 busy: RefCell::new(Vec::new()),
+                archive_results: RefCell::new(Vec::new()),
                 down_lines: Vec::new(),
             }
         }
     }
 
     impl Env for FakeEnv {
+        fn archive(&self, _idle: bool) -> Result<Checkpoint, String> {
+            let mut answers = self.archive_results.borrow_mut();
+            if answers.is_empty() { return Err("unexpected archive call".into()); }
+            answers.remove(0)
+        }
         fn snapshot(&self) -> Option<StackState> {
             if self.states.is_empty() {
                 return None; // 「没有快照」：恢复测试用
@@ -1309,6 +1393,79 @@ mod tests {
             assert!(apply::last_committed_upgrade(&root).is_some());
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn archive_checkpoint_protects_the_swap_and_rollback() {
+        use serde_json::json;
+        for scenario in ["busy", "changed", "lost", "recovery-failed", "ok", "damaged"] {
+            let root = temp_root(&format!("archive-{scenario}"));
+            let args = [("bin/aios-database.exe", &b"new"[..]),
+                ("bin/duckdb/duckdb.dll", &b"lib"[..]), ("bin/duckdb/ducklake.duckdb_extension", &b"ext"[..])];
+            let mut p = plan(&root, &args, proto::JobKindName::Upgrade);
+            let manifest = p.manifest.as_mut().unwrap();
+            let be = &manifest.files[0];
+            manifest.components.push(proto::UpgradeComponent { id: "backend".into(), path: be.path.clone(),
+                sha256: be.sha256.clone(), bytes: be.bytes, ..Default::default() });
+            let doc = json!({"name":"test","version":"2","files":manifest.files,
+                "history_runtime":{"schema_version":4,"platform":"windows-x64","version":"1.5.2"}});
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let hash = apply::sha256_hex(&bytes);
+            std::fs::write(store::blobs_dir(&root).join(&hash), &bytes).unwrap();
+            manifest.release_json = Some(proto::UpgradeReleaseJson { bytes:bytes.len() as u64, sha256:hash });
+            let mut old = doc.clone();
+            old["files"][0]["sha256"] = json!(apply::sha256_hex(b"old"));
+            std::fs::write(root.join("release.json"), old.to_string()).unwrap();
+            for (name, b) in args {
+                let target = root.join(name);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, if name.ends_with("exe") { &b"old"[..] } else { b }).unwrap();
+            }
+            if scenario == "damaged" {
+                std::fs::write(root.join("bin/duckdb/duckdb.dll"), "bad").unwrap();
+            }
+            std::fs::write(root.join("stack.toml"), "[backend.env]\nAIOS_HISTORY_ARCHIVE_DIR='archive'\n").unwrap();
+            let before = Checkpoint::default();
+            let err = || Err("归档不可用".to_owned());
+            let ok = || Ok(before.clone());
+            let env = FakeEnv::new(&root,vec![snap(healthy(),"ok",true,5)],vec![]);
+            *env.archive_results.borrow_mut() = match scenario {
+                "busy" => vec![err()],
+                "changed" => vec![ok(),err()],
+                "lost" => vec![ok(),ok(),err(),ok()],
+                "recovery-failed" => vec![ok(),ok(),err(),err()],
+                "ok" => vec![ok(),ok(),ok()],
+                _ => vec![],
+            };
+            let result = run(&p,&env);
+            let expected = match scenario {
+                "ok" => proto::UpgradeOutcome::Ok,
+                "lost" => proto::UpgradeOutcome::RolledBack,
+                _ => proto::UpgradeOutcome::Failed,
+            };
+            assert_eq!(result.report.outcome,expected,"{scenario}: {}",result.report.message);
+            assert!(env.archive_results.borrow().is_empty(),"{scenario}");
+            if matches!(scenario,"busy"|"changed"|"damaged") { assert!(env.stack_calls.borrow().is_empty()); }
+            if scenario=="lost" { assert_eq!(*env.stack_calls.borrow(),vec!["down","up -NoInit","down","up -NoInit"]); }
+            assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), if scenario=="ok" {b"new"} else {b"old"});
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn configured_archive_blocks_incomplete_package_before_downtime() {
+        let root = temp_root("archive-missing");
+        std::fs::write(root.join("stack.toml"), "[backend.env]\nAIOS_HISTORY_ARCHIVE_DIR = 'history'\n").unwrap();
+        let mut p = plan(&root, &[("bin/aios-database.exe", b"candidate")], proto::JobKindName::Upgrade);
+        p.ignore_unhealthy = true;
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        let result = run(&p, &env);
+        let calls = env.stack_calls.borrow().clone();
+        let untouched = !root.join("bin/aios-database.exe").exists();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(result.report.failed_step, proto::failed_step::PREFLIGHT);
+        assert!(calls.is_empty() && untouched);
     }
 
     #[test]

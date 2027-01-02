@@ -51,6 +51,7 @@ pub mod takeover;
 pub mod timefmt;
 pub mod token;
 pub mod upgrade_apply;
+mod upgrade_archive;
 pub mod upgrade_http;
 pub mod upgrade_key;
 pub mod upgrade_run;
