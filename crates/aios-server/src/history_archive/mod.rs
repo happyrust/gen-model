@@ -1,5 +1,6 @@
 //! Optional local archive of E3D history, independent of the live model store.
 mod batch;
+mod capture;
 mod demand;
 mod engine;
 mod identity;
@@ -32,6 +33,19 @@ struct Archive {
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await?
 }
+fn checkpoint_interval() -> Result<usize> {
+    let interval = std::env::var("AIOS_HISTORY_CHECKPOINT_INTERVAL")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(50);
+    ensure!(
+        (1..=1000).contains(&interval),
+        "归档检查点间隔必须在 1 到 1000 之间"
+    );
+    Ok(interval)
+}
+
 impl Archive {
     fn open(root: &Path, host: Option<AppState>) -> Result<Arc<Self>> {
         Self::open_mode(root, host, None)
@@ -41,15 +55,7 @@ impl Archive {
         host: Option<AppState>,
         preview: Option<demand::Preview>,
     ) -> Result<Arc<Self>> {
-        let interval = std::env::var("AIOS_HISTORY_CHECKPOINT_INTERVAL")
-            .ok()
-            .map(|v| v.parse::<usize>())
-            .transpose()?
-            .unwrap_or(50);
-        ensure!(
-            (1..=1000).contains(&interval),
-            "归档检查点间隔必须在 1 到 1000 之间"
-        );
+        let interval = checkpoint_interval()?;
         let mut store = Store::open(
             root,
             &store::runtime()?,
@@ -60,7 +66,15 @@ impl Archive {
         if host.is_some() {
             store.recover_queue()?;
         }
-        Ok(Arc::new(Self {
+        Ok(Self::from_store(store, host, preview, interval))
+    }
+    fn from_store(
+        store: Store,
+        host: Option<AppState>,
+        preview: Option<demand::Preview>,
+        interval: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             root: store.root.clone(),
             schema_version: store.schema_version,
             identity: store.identity.clone(),
@@ -71,7 +85,7 @@ impl Archive {
             store: Mutex::new(store),
             host,
             work: Default::default(),
-        }))
+        })
     }
     async fn with_store<T: Send + 'static>(
         self: &Arc<Self>,
@@ -155,79 +169,28 @@ pub async fn export(root: PathBuf, dbnum: u32, through: Option<u32>, rebuild: bo
     };
     let provider = ElementAttributeProvider::new(&id.project, &id.mdb);
     let attributes = provider.get().await?;
-    let mut db = Store::open(&root, &store::runtime()?, Some(&id))?;
-    let mut generation = format!("db{dbnum}-{}", store::unique());
-    let mut prev = None;
-    let mut offset = 0;
-    let interval = std::env::var("AIOS_HISTORY_CHECKPOINT_INTERVAL")
-        .ok()
-        .map(|v| v.parse::<usize>())
-        .transpose()?
-        .unwrap_or(50);
-    ensure!(
-        (1..=1000).contains(&interval),
-        "检查点间隔应在 1 到 1000 内"
-    );
-    if !rebuild
-        && let Some(g) = db
-            .generations()?
+    let interval = checkpoint_interval()?;
+    let db = Store::open(&root, &store::runtime()?, Some(&id))?;
+    let archive = Archive::from_store(db, None, None, interval);
+    let current = if rebuild {
+        None
+    } else {
+        archive
+            .generations()
+            .await?
             .into_iter()
-            .find(|x| x.dbnum == dbnum && x.current)
-    {
-        let chain = db.chain(&g.generation)?;
-        if through.is_some() && stop < chain.len() && src.sessions.starts_with(&chain) {
-            anyhow::bail!("指定终点早于已归档版本，请使用原有归档查询历史");
-        }
-        if scheduler::can_append(&g, &chain, &src, stop)
-            && archive_capture::prefix_matches(dbnum, &chain, &db.proofs(&g.generation)?)?
-        {
-            let prior = db.load(&g.generation, g.last_sesno)?;
-            if g.source_revision == src.revision
-                || scheduler::equivalent_tail(
-                    &prior,
-                    &archive_capture::capture(dbnum, g.last_sesno, &attributes).await?,
-                )
-            {
-                offset = chain.len();
-                prev = Some(prior);
-                generation = g.generation;
-            }
-        }
-    }
-    println!(
-        "库 {dbnum}，归档 {generation}，源链 {}，目标 {stop}，已完成 {offset}",
-        src.sessions.len()
-    );
-    for (i, &n) in src.sessions[..stop].iter().enumerate().skip(offset) {
-        store::check_capacity(&db.root)?;
-        let started = std::time::Instant::now();
-        let frame = archive_capture::capture_after(dbnum, n, &attributes, prev.as_ref())
-            .await
-            .with_context(|| format!("采集保存 {n}"))?;
-        ensure!(frame["revision"] == src.revision, "来源修订变化，停止发布");
-        let meshes = store::stage_meshes(&db.root, &src.mesh_dir, &frame)?;
-        let captured = started.elapsed().as_millis();
-        db.put(
-            &generation,
-            &src.generation,
-            &frame,
-            prev.as_ref(),
-            &meshes,
-            interval,
-        )?;
-        let count = |k: &str| frame[k].as_array().map_or(0, Vec::len);
-        println!(
-            "published {}/{} sesno={n} nodes={} units={} meshes={} changes={} capture_ms={} total_ms={}",
-            i + 1,
+            .find(|g| g.current && g.dbnum == dbnum)
+    };
+    archive
+        .capture_range(
+            dbnum,
+            &src,
             stop,
-            count("nodes"),
-            count("units"),
-            meshes.len(),
-            count("changes"),
-            captured,
-            started.elapsed().as_millis()
-        );
-        prev = Some(frame);
-    }
-    Ok(())
+            &attributes,
+            current.as_ref(),
+            capture::Mode::Export {
+                bounded: through.is_some(),
+            },
+        )
+        .await
 }

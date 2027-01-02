@@ -108,6 +108,15 @@ pub(super) struct Generation {
     pub sites: Vec<Value>,
 }
 
+impl Generation {
+    pub(super) fn hide_sources(rows: &mut [Self]) {
+        for row in rows {
+            row.source_key.clear();
+            row.source_revision.clear();
+        }
+    }
+}
+
 fn single_string(db: &mut Engine, sql: &str) -> Result<String> {
     let mut rows = db.rows(sql)?;
     ensure!(rows.len() == 1, "目录记录数量异常，期望一行");
@@ -234,7 +243,8 @@ impl Store {
         identity: Option<&crate::ServiceIdentity>,
     ) -> Result<Self> {
         ensure!(!root.join(".incomplete").try_exists()?, "归档复制尚未完成");
-        if root.join("backup.json").try_exists()? {
+        if root.join("backup.json").try_exists()? || root.join("complete").try_exists()? {
+            ensure!(root.join("backup.json").is_file(), "备份缺少清单");
             ensure!(root.join("complete").is_file(), "备份缺少完成标记");
             ensure!(identity.is_none(), "备份只读，请先恢复到新目录");
         }
@@ -820,14 +830,14 @@ mod maintenance_tests {
         }
         source.root = scratch.path().to_path_buf();
         println!("backing up {}", active.generation);
-        source.backup(&active.generation)?;
+        source.backup()?;
         drop(source);
         let backup = fs::read_dir(scratch.path().join("backups"))?
             .next()
             .context("未创建备份")??
             .path();
         ensure!(
-            fs::read_to_string(backup.join("complete"))? == active.generation,
+            fs::read(backup.join("complete"))? == super::super::maintenance::BACKUP_MARKER,
             "备份尚未完成"
         );
         let mut restored = Store::open(&backup, &rt, None)?;
@@ -874,7 +884,7 @@ mod maintenance_tests {
         db.enable(8000)?;
         assert_eq!(db.subscriptions()?.len(), 1);
         db.compact()?;
-        db.backup("trial")?;
+        db.backup()?;
         let dir = fs::read_dir(base.join("backups"))?.next().unwrap()?.path();
         ensure!(dir.join("complete").is_file(), "没有备份完成标志");
         let mut restored = Store::open(&dir, &rt, None)?;
@@ -937,6 +947,40 @@ mod pilot_tests {
         example(
             json!({"format":1,"dbnum":8000,"sesno":1,"previous":null,"nodes":[],"units":[],"attributes":{},"changes":[],"meshes":[],"revision":"r"}),
         )
+    }
+
+    #[test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    fn verify_subscriptions_and_legacy_restore() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("online");
+        let backup = tmp.path().join("copy");
+        let restored = tmp.path().join("restored");
+        let id = crate::ServiceIdentity::new("TEST", "ALL", "n");
+        let mut db = Store::open(&root, &runtime()?, Some(&id))?;
+        db.put("g", "src", &sample(), None, &BTreeMap::new(), 50)?;
+        db.enable(8000)?;
+        db.enable(7997)?;
+        drop(db);
+        let actual = backup_archive(&root, &backup)?;
+        assert_eq!(actual["subscriptions"], json!([7997, 8000]));
+        let file = backup.join("backup.json");
+        let mut manifest = actual.clone();
+        manifest["subscriptions"] = json!([8000]);
+        fs::write(&file, serde_json::to_vec(&manifest)?)?;
+        assert!(verify_archive(&backup).is_err());
+        assert!(restore_archive(&backup, &restored).is_err());
+        assert!(!restored.exists());
+        manifest.as_object_mut().unwrap().remove("subscriptions");
+        fs::write(&file, serde_json::to_vec(&manifest)?)?;
+        assert!(verify_archive(&backup).is_err());
+        fs::write(backup.join("complete"), b"v4")?;
+        assert_eq!(verify_archive(&backup)?["subscriptions_verified"], false);
+        let result = restore_archive(&backup, &restored)?;
+        assert_eq!(result["subscriptions_verified"], false);
+        assert_eq!(verify_archive(&restored)?["subscriptions"], json!([]));
+        assert_eq!(verify_archive(&root)?["subscriptions"], json!([7997, 8000]));
+        Ok(())
     }
 
     #[test]

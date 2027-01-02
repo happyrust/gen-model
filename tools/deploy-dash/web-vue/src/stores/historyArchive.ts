@@ -6,7 +6,7 @@ import { useUiStore } from './uiStore';
 
 export const actions = {
   initialize: '首次归档', backfill: '补录', verify: '校验', rebuild: '重建',
-  compact: '合并小文件', backup: '备份'
+  compact: '合并小文件', backup: '备份全工程'
 } as const;
 export const controls = { pause: '暂停', resume: '继续', cancel: '取消' } as const;
 export const states: Record<string, string> = {
@@ -19,10 +19,10 @@ type Control = keyof typeof controls;
 type Job = { id: string; dbnum: number; action: Action; state: string; done: number; total: number; error?: string };
 export type Db = {
   dbnum: number; generation: string; latest_sesno: number; archived_sesno: number;
-  applied_sesno?: number; pending_apply?: number | null; reconcile_error?: string | null;
+  coverage?: string; applied_sesno?: number; pending_apply?: number | null; reconcile_error?: string | null;
   gaps: number | null; bytes: number; enabled: boolean; state: string; error?: string | null;
 };
-type Status = { maintenance_active?: boolean; read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
+type Status = { gaps_total?: number | null; generations?: Generation[]; maintenance_active?: boolean; read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
 export type Generation = {
   dbnum: number; generation: string; current: boolean; first_sesno: number; last_sesno: number;
   sessions: number; revision: string; sites: { refno: string; name: string; noun: string }[];
@@ -78,8 +78,10 @@ export const useHistoryArchive = defineStore('historyArchive', () => {
       const next: Status = await api(prefix + 'status', { signal });
       if (request.signal.aborted) return;
       if (typeof next?.enabled !== 'boolean' || typeof next.offline !== 'boolean'
+        || (next.gaps_total != null && !count(next.gaps_total))
         || !Array.isArray(next.dbnums) || !Array.isArray(next.jobs)) throw new Error('无法识别历史归档状态，请核对服务版本。');
-      const data = next.enabled || next.offline ? await api(prefix + 'generations', { signal }) : { generations: [] };
+      const data = next.generations !== undefined ? next
+        : next.enabled || next.offline ? await api(prefix + 'generations', { signal }) : { generations: [] };
       if (request.signal.aborted) return;
       if (!Array.isArray(data?.generations)
         || data.generations.some((g: Generation) => !Array.isArray(g?.sites) || !g.generation || !Number.isInteger(g.dbnum))
@@ -150,7 +152,7 @@ export const useHistoryArchive = defineStore('historyArchive', () => {
       verify: '检查已归档的记录和模型资产。',
       rebuild: '重新采集当前库的历史，可能需要较长时间。请先确认空间充足。',
       compact: '合并归档小文件，执行期间会占用额外磁盘空间。',
-      backup: '备份归档数据和模型资产，请确保目标磁盘空间充足。'
+      backup: '备份整个工程的全部世代、网格与订阅。恢复后自动补录，不恢复任务队列。'
     };
     return post('jobs', { dbnum: row.dbnum, action, generation }, row.dbnum, actions[action],
       (generation ? '世代 ' + generation + '。' : '') + hint[action], action === 'rebuild');

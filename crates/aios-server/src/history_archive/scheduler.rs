@@ -1,7 +1,7 @@
 use super::{
     Archive, blocking,
     engine::literal,
-    store::{Generation, Store, stage_meshes, unique},
+    store::{Generation, Store, unique},
 };
 use aios_database::history::archive_capture::{self, Source};
 use aios_database::store_ops::dbnum_state::{self, DbnumState};
@@ -182,7 +182,7 @@ fn design(row: &DbnumState) -> bool {
     row.db_type.eq_ignore_ascii_case("DESI") || row.db_type.eq_ignore_ascii_case("ISOD")
 }
 
-fn checked_stop(row: &DbnumState, source: &Source) -> Result<usize> {
+pub(super) fn checked_stop(row: &DbnumState, source: &Source) -> Result<usize> {
     ensure!(
         row.initialized && design(row),
         "仅归档已登记并初始化的设计库"
@@ -385,12 +385,18 @@ impl Store {
             (capture && job.state == State::Cancelled).then_some((job.request.dbnum, false));
         self.change(job, disable)
     }
-    fn running(&self, id: &str) -> Result<Job> {
+    pub(super) fn running(&self, id: &str) -> Result<Job> {
         let job = self.job(id)?;
         ensure!(job.state == State::Running, "已暂停或取消");
         Ok(job)
     }
-    fn begin_capture(&mut self, id: &str, target: &str, done: usize, total: usize) -> Result<()> {
+    pub(super) fn begin_capture(
+        &mut self,
+        id: &str,
+        target: &str,
+        done: usize,
+        total: usize,
+    ) -> Result<()> {
         let mut job = self.running(id)?;
         job.target_generation = Some(target.to_owned());
         job.done = done;
@@ -456,7 +462,11 @@ impl Archive {
         if matches!(action, Action::Verify | Action::Backup | Action::Compact) {
             let g = selected.context("没有可维护的已发布世代")?.clone();
             let task = id.clone();
-            let total = g.sessions;
+            let total = if action == Action::Backup {
+                super::maintenance::project_sessions(&all)?
+            } else {
+                g.sessions
+            };
             self.with_store(move |db| {
                 let mut job = db.running(&task)?;
                 job.total = total;
@@ -471,8 +481,7 @@ impl Archive {
             let result = self
                 .with_store(move |db| {
                     if action == Action::Backup {
-                        // copy_verified validates every generation and the copy.
-                        return db.backup(&g.generation);
+                        return db.backup();
                     }
                     ensure!(db.verify(&g.generation)? == total, "世代覆盖范围变化");
                     if action == Action::Compact {
@@ -493,111 +502,20 @@ impl Archive {
         let stop = checked_stop(&row, &source)?;
         lock(&self.work.observed).insert(dbnum, Observation::inspected(&row, &source, stop));
         let atts = host.element_attributes.get().await?;
-        let mut generation = job
-            .target_generation
-            .clone()
-            .unwrap_or_else(|| format!("db{dbnum}-{}", unique()));
-        let mut skip = 0;
-        let mut prior = None;
-        if (action != Action::Rebuild || job.target_generation.is_some())
-            && let Some(old) = selected
-        {
-            let k = old.generation.clone();
-            let chain = self.with_store(move |db| db.chain(&k)).await?;
-            let prior_key = old.generation.clone();
-            let history = self.with_store(move |db| db.proofs(&prior_key)).await?;
-            let prefix = chain.clone();
-            if can_append(old, &chain, &source, stop)
-                && blocking(move || archive_capture::prefix_matches(dbnum, &prefix, &history))
-                    .await?
-            {
-                let mut same = true;
-                if old.source_revision != source.revision {
-                    let stored_key = old.generation.clone();
-                    let end = old.last_sesno;
-                    let stored = self.with_store(move |db| db.load(&stored_key, end)).await?;
-                    let now = archive_capture::capture(dbnum, end, &atts).await?;
-                    ensure!(now["revision"] == source.revision, "核对时源库变化，请重试");
-                    same = equivalent_tail(&stored, &now);
-                    prior = Some(stored);
-                }
-                if same && stop == chain.len() && old.source_revision != source.revision {
-                    let generation = literal(&old.generation);
-                    let rev = literal(&source.revision);
-                    let task = id.clone();
-                    self.with_store(move |db| {
-                        db.running(&task)?;
-                        db.db.exec(&format!("UPDATE hist.source_generations SET source_revision={rev} WHERE generation={generation} AND current"))
-                    }).await?;
-                }
-                if same {
-                    generation = old.generation.clone();
-                    skip = chain.len();
-                }
-            }
-        }
-        if skip == 0 {
-            ensure!(
-                job.target_generation.is_none() || selected.is_none(),
-                "归档来源已变化，不能续写旧任务"
-            );
-            prior = None;
-        }
-        let key = generation.clone();
-        let task = id.clone();
-        self.with_store(move |db| db.begin_capture(&task, &key, skip, stop))
-            .await?;
-        if skip > 0 && prior.is_none() && skip < stop {
-            let k = generation.clone();
-            let last = source.sessions[skip - 1];
-            prior = Some(self.with_store(move |db| db.load(&k, last)).await?);
-        }
-        let archive_root = self.root.clone();
-        let mesh_dir = source.mesh_dir.clone();
-        for (i, &n) in source.sessions[..stop].iter().enumerate().skip(skip) {
-            if self.job(id.clone()).await?.state != State::Running {
-                return Ok(());
-            }
-            super::store::check_capacity(&archive_root)?;
-            let frame = archive_capture::capture_after(dbnum, n, &atts, prior.as_ref())
-                .await
-                .with_context(|| format!("库 {dbnum} 保存 {n} 采集失败"))?;
-            ensure!(
-                frame["revision"] == source.revision,
-                "采集时源库变化，等待下一次重试"
-            );
-            let root = archive_root.clone();
-            let dir = mesh_dir.clone();
-            let (frame, mesh) = blocking(move || {
-                let mesh = stage_meshes(&root, &dir, &frame)?;
-                Ok((frame, mesh))
-            })
-            .await?;
-            let latest = dbnum_state::read_committed(dbnum)
-                .await?
-                .filter(|r| r.dbnum == dbnum)
-                .context("登记库已移除")?;
-            ensure!(
-                checked_stop(&latest, &source)? >= stop,
-                "已应用水位发生回退，停止归档"
-            );
-            let task = id.clone();
-            let key = generation.clone();
-            let origin = source.generation.clone();
-            let interval = self.interval;
-            prior = Some(
-                self.with_store(move |db| {
-                    db.running(&task)?;
-                    db.put(&key, &origin, &frame, prior.as_ref(), &mesh, interval)?;
-                    if let Some(job) = db.jobs.iter_mut().find(|j| j.id == task) {
-                        job.done = i + 1;
-                    }
-                    Ok(frame)
-                })
-                .await?,
-            );
-        }
-        Ok(())
+        let existing = if action == Action::Rebuild && job.target_generation.is_none() {
+            None
+        } else {
+            selected
+        };
+        self.capture_range(
+            dbnum,
+            &source,
+            stop,
+            &atts,
+            existing,
+            super::capture::Mode::Online(&job),
+        )
+        .await
     }
 
     async fn scan(self: &Arc<Self>) -> Result<()> {
@@ -777,7 +695,7 @@ impl Archive {
         let gate = self.work.maintenance.read().await;
         let busy = gate.is_some();
         let Snapshot {
-            generations: gs,
+            generations: mut gs,
             enabled,
             jobs,
             bytes,
@@ -799,23 +717,38 @@ impl Archive {
                 ..Default::default()
             });
         }
+        let mut gaps_total = Some(0usize);
         let rows = observed.into_iter().map(|(k,v)| {
             let g = gs.iter().find(|g| g.current && g.dbnum == k);
             let j = jobs.iter().rev().find(|j| j.request.dbnum == k);
+            let subscribed = enabled.contains(&k);
+            let gaps = if subscribed && v.error.is_none() { v.gaps(g) } else { None };
+            let coverage = if !subscribed { "disabled" }
+                else if v.error.is_some() { "error" }
+                else {match gaps { Some(0) => "current", Some(_) => "pending", None => "unknown" }};
+            if subscribed {
+                gaps_total = gaps_total.zip(gaps).and_then(|(a,b)| a.checked_add(b));
+            }
             json!({
                 "dbnum": k, "generation": g.map_or("", |x| x.generation.as_str()),
                 "latest_sesno": v.head, "applied_sesno": v.applied,
                 "archived_sesno": g.map_or(0, |x| x.last_sesno),
-                "gaps": v.gaps(g), "pending_apply": v.pending_apply, "reconcile_error": v.error,
-                "bytes": bytes.get(&k).copied().unwrap_or(0), "enabled": enabled.contains(&k),
+                "gaps": gaps, "coverage": coverage,
+                "pending_apply": if subscribed { v.pending_apply } else { None },
+                "reconcile_error": if subscribed { v.error } else { None },
+                "bytes": bytes.get(&k).copied().unwrap_or(0), "enabled": subscribed,
                 "state": j.map_or(json!("idle"), |j| json!(j.state)), "error": j.and_then(|j| j.error.as_ref())
             })
         }).collect::<Vec<_>>();
         let mut status = json!({
-            "enabled": true, "offline": self.offline, "dbnums": rows,
+            "enabled": true, "offline": self.offline, "dbnums": rows, "gaps_total": gaps_total,
             "jobs": jobs.iter().rev().collect::<Vec<_>>(),
             "read_only": busy || self.host.is_none(), "maintenance_active": busy
         });
+        if self.host.is_some() {
+            Generation::hide_sources(&mut gs);
+            status["generations"] = json!(gs);
+        }
         if !self.offline {
             status["on_demand"] = demand;
         }
@@ -823,137 +756,21 @@ impl Archive {
     }
 }
 
-pub(super) fn can_append(g: &Generation, chain: &[u32], src: &Source, stop: usize) -> bool {
-    !chain.is_empty()
-        && chain.len() == g.sessions
-        && chain.len() <= stop
-        && src.generation == g.source_key
-        && src.sessions.starts_with(chain)
-}
-pub(super) fn equivalent_tail(a: &Value, b: &Value) -> bool {
-    [
-        "dbnum",
-        "sesno",
-        "previous",
-        "session_time",
-        "comment",
-        "user",
-        "nodes",
-        "attributes",
-        "changes",
-        "meshes",
-    ]
-    .iter()
-    .all(|k| a[*k] == b[*k])
-        && a["units"]
-            .as_array()
-            .zip(b["units"].as_array())
-            .is_some_and(|(x, y)| {
-                x.len() == y.len()
-                    && x.iter().zip(y).all(|(l, r)| {
-                        l["unit_refno"] == r["unit_refno"]
-                            && l["geometry"]["geometryKey"] == r["geometry"]["geometryKey"]
-                    })
-            })
-}
 impl Store {
     #[cfg(test)]
     pub fn enable(&mut self, n: u32) -> Result<()> {
         self.db.exec(&format!("INSERT INTO hist.archive_enabled SELECT {n} WHERE NOT EXISTS (SELECT 1 FROM hist.archive_enabled WHERE dbnum={n})"))
     }
     pub fn subscriptions(&mut self) -> Result<BTreeSet<u32>> {
-        self.db
-            .rows("SELECT dbnum FROM hist.archive_enabled")?
-            .into_iter()
-            .map(|n| Ok(n.parse()?))
-            .collect()
+        let mut subscriptions = BTreeSet::new();
+        for key in self.db.rows("SELECT dbnum FROM hist.archive_enabled")? {
+            let n = key.parse::<u32>()?;
+            ensure!(n > 0 && subscriptions.insert(n), "订阅库号无效或重复");
+        }
+        Ok(subscriptions)
     }
     pub(super) fn compact(&mut self) -> Result<()> {
         self.db.exec("CALL ducklake_merge_adjacent_files('hist');")
-    }
-    pub(super) fn backup(&mut self, id: &str) -> Result<()> {
-        super::store::check_capacity(&self.root)?;
-        let backup = self.root.join("backups").join(unique());
-        std::fs::create_dir_all(backup.parent().context("缺少备份上级目录")?)?;
-        self.copy_verified(&backup, Some(id))?;
-        Ok(())
-    }
-
-    pub(super) fn copy_tables(&mut self, backup: &std::path::Path) -> Result<()> {
-        // Copy a stable committed view and mesh content; never copy a live catalog's WAL.
-
-        let uri = literal(&format!(
-            "ducklake:{}",
-            super::engine::native_path(&backup.join("history.ducklake"))?
-        ));
-        self.db.exec(&format!("ATTACH {uri} AS saved"))?;
-        // A single CTAS over every historical payload can exceed the
-        // 768 MB database budget. Publish only the completion marker, not a
-        // partly copied catalog. The caller holds the exclusive store lock.
-        let copied = (|| -> Result<()> {
-            let db = &mut self.db;
-            let generations = db.rows("SELECT generation FROM hist.source_generations")?;
-            for name in [
-                "archive_identity",
-                "source_generations",
-                "archive_enabled",
-                "sessions",
-                "source_dependencies",
-                "archive_batches",
-            ] {
-                db.exec(&format!(
-                    "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name}"
-                ))
-                .with_context(|| format!("备份目录表 {name}"))?;
-            }
-            // Filter before materializing the JSON columns. Keep checkpoints,
-            // deltas, ordinals and tombstones exactly as committed.
-            for name in [
-                "attribute_changes",
-                "hierarchy_changes",
-                "model_instances",
-                "model_checkpoints",
-                "mesh_assets",
-                "element_changes",
-            ] {
-                db.exec(&format!(
-                    "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name} LIMIT 0"
-                ))?;
-                for generation in &generations {
-                    let g = literal(generation);
-                    let sessions = db.rows(&format!(
-                        "SELECT sesno FROM hist.sessions WHERE generation={g} ORDER BY chain_pos"
-                    ))?.into_iter().map(|v| v.parse::<u32>()).collect::<Result<Vec<_>, _>>()?;
-                    for span in sessions.chunks(16) {
-                        let lo = span[0];
-                        let hi = span[span.len() - 1];
-                        db.exec(&format!(
-                            "INSERT INTO saved.{name} SELECT * FROM hist.{name} WHERE generation={g} AND sesno BETWEEN {lo} AND {hi}"
-                        )).with_context(|| format!("备份 {name} 保存 {lo} 到 {hi}"))?;
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.db.exec("DETACH saved")?;
-        copied?;
-        let dest = backup.join("meshes");
-        std::fs::create_dir_all(&dest)?;
-        for k in self
-            .db
-            .rows("SELECT DISTINCT mesh_id FROM hist.mesh_assets")?
-        {
-            ensure!(super::store::valid_mesh(&k), "非法资产标识");
-            let name = format!("{k}.mesh");
-            let target = dest.join(&name);
-            std::fs::copy(self.root.join("meshes").join(&name), &target)?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(target)?
-                .sync_all()?;
-        }
-
-        Ok(())
     }
 }
 #[cfg(test)]

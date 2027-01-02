@@ -23,7 +23,7 @@ use std::{
 };
 
 type Service = Arc<Archive>;
-type Params = BTreeMap<String, String>;
+pub(super) type Params = BTreeMap<String, String>;
 type Reply = Result<Json<Value>, ApiError>;
 
 pub(super) fn resource_error(e: &anyhow::Error) -> bool {
@@ -93,10 +93,7 @@ async fn catalog(State(a): State<Service>) -> Reply {
     } else {
         a.generations().await.map_err(unavailable)?
     };
-    for g in &mut gs {
-        g.source_key.clear();
-        g.source_revision.clear();
-    }
+    Generation::hide_sources(&mut gs);
     Ok(Json(
         json!({"schema_version":a.schema_version, "legacy_unverified":a.schema_version == 3,"offline":a.offline,"on_demand":a.preview.is_some(),"project":a.identity.project,"mdb":a.identity.mdb,"namespace":a.identity.namespace,"generations":gs}),
     ))
@@ -164,7 +161,7 @@ fn history_path(path: &str) -> bool {
     )
 }
 
-fn choose(gs: &[Generation], p: &Params) -> Result<Generation, ApiError> {
+pub(super) fn choose(gs: &[Generation], p: &Params) -> Result<Generation, ApiError> {
     let num = p
         .get("archive_dbnum")
         .or_else(|| p.get("dbnum"))
@@ -295,6 +292,94 @@ pub(super) async fn route_query(a: Service, path: String, p: Params) -> Result<R
     }
     Ok(resp)
 }
+pub(super) const PINS: &[&str] = &[
+    "generation",
+    "archive_revision",
+    "archive_dbnum",
+    "archive_sesno",
+    "archive_base_sesno",
+    "archive_a",
+    "archive_b",
+];
+
+pub(super) fn params(req: &Request) -> Result<Params, ApiError> {
+    let bad = || ApiError::bad_request("历史参数重复或无效");
+    let Query(pairs) =
+        Query::<Vec<(String, String)>>::try_from_uri(req.uri()).map_err(|_| bad())?;
+    let mut p = Params::new();
+    for (k, v) in pairs {
+        if p.insert(k, v).is_some() {
+            return Err(bad());
+        }
+    }
+    Ok(p)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ReadSource {
+    Live,
+    Demand,
+    Archive,
+}
+
+pub(super) async fn read_source(
+    a: Option<&Service>,
+    p: &mut Params,
+) -> Result<ReadSource, ApiError> {
+    use ReadSource::*;
+    let source = p.get("history_source").map(String::as_str);
+    let pinned = PINS.iter().any(|k| p.contains_key(*k));
+    let bad = || ApiError::bad_request("无效或冲突的历史数据来源");
+    if !matches!(source, None | Some("live" | "archive" | "auto")) {
+        return Err(bad());
+    }
+    let Some(a) = a else {
+        if pinned || source == Some("archive") {
+            return Err(ApiError::service_unavailable(
+                "ARCHIVE_DISABLED",
+                "当前服务未启用归档",
+            ));
+        }
+        return Ok(Live);
+    };
+    if a.preview.is_some() {
+        return if source == Some("live") {
+            Err(bad())
+        } else {
+            Ok(Demand)
+        };
+    }
+    match source {
+        Some("archive") => Ok(Archive),
+        None | Some("auto") if a.offline => Ok(Archive),
+        Some("auto") if pinned => Ok(Archive),
+        Some("auto") => {
+            let gs = a.generations().await.map_err(unavailable)?;
+            let Ok(g) = choose(&gs, p) else {
+                return Ok(Demand);
+            };
+            let n = g.dbnum;
+            let synced = blocking(move || archive_capture::inspect(n))
+                .await
+                .is_ok_and(|s| {
+                    s.generation == g.source_key
+                        && s.revision == g.source_revision
+                        && s.sessions.len() == g.sessions
+                        && s.sessions.last() == Some(&g.last_sesno)
+                });
+            if !synced {
+                return Ok(Demand);
+            }
+            p.insert("generation".into(), g.generation);
+            p.insert("archive_revision".into(), g.revision);
+            Ok(Archive)
+        }
+        None if !pinned => Ok(Demand),
+        Some("live") if !a.offline && !pinned => Ok(Live),
+        _ => Err(bad()),
+    }
+}
+
 async fn archive_dispatch(
     State(a): State<Service>,
     req: Request,
@@ -303,53 +388,14 @@ async fn archive_dispatch(
     let raw = req.uri().path();
     let path = raw.strip_prefix("/api/v1/").unwrap_or("");
     if req.method() == Method::POST && path == "model/history/geometry/batch" {
-        return super::batch::dispatch(a, req, next).await;
+        return super::batch::dispatch(Some(a), req, next).await;
     }
     if req.method() == Method::GET && history_path(path) {
-        let Query(p) = Query::<Params>::try_from_uri(req.uri())
-            .map_err(|_| ApiError::bad_request("归档参数无效"))?;
-        if Query::<Vec<(String, String)>>::try_from_uri(req.uri())
-            .map_or(true, |q| q.0.len() != p.len())
-        {
-            return Err(ApiError::bad_request("历史参数重复或无效"));
-        }
-        if a.preview.is_some() {
-            return a.demand_query(path.to_owned(), p, req, next).await;
-        }
-        match p.get("history_source").map(String::as_str) {
-            Some("archive") => {}
-            Some("live") | None
-                if !a.offline
-                    && !p.contains_key("generation")
-                    && !p.contains_key("archive_revision") =>
-            {
-                if !p.contains_key("history_source") {
-                    return a.demand_query(path.to_owned(), p, req, next).await;
-                }
-                return Ok(next.run(req).await);
-            }
-            None if a.offline => {}
-            Some("auto") if !a.offline => {
-                if !p.contains_key("generation") && !p.contains_key("archive_revision") {
-                    let gs = a.generations().await.unwrap_or_default();
-                    let Ok(g) = choose(&gs, &p) else {
-                        return a.demand_query(path.to_owned(), p, req, next).await;
-                    };
-                    let n = g.dbnum;
-                    let synced = blocking(move || archive_capture::inspect(n))
-                        .await
-                        .is_ok_and(|s| {
-                            s.generation == g.source_key
-                                && s.revision == g.source_revision
-                                && s.sessions.len() == g.sessions
-                                && s.sessions.last() == Some(&g.last_sesno)
-                        });
-                    if !synced {
-                        return a.demand_query(path.to_owned(), p, req, next).await;
-                    }
-                }
-            }
-            _ => return Err(ApiError::bad_request("无效的历史数据来源")),
+        let mut p = params(&req)?;
+        match read_source(Some(&a), &mut p).await? {
+            ReadSource::Live => return Ok(next.run(req).await),
+            ReadSource::Demand => return a.demand_query(path.to_owned(), p, req, next).await,
+            ReadSource::Archive => {}
         }
         let response = route_query(a, path.to_owned(), p).await?;
         if let Some(tag) = response.headers().get(header::ETAG)
@@ -384,23 +430,12 @@ async fn disabled() -> Json<Value> {
     Json(json!({"enabled":false,"offline":false,"jobs":[],"dbnums":[]}))
 }
 async fn reject_disabled(req: Request, next: Next) -> Result<Response, ApiError> {
-    if req
-        .uri()
-        .path()
-        .strip_prefix("/api/v1/")
-        .is_some_and(history_path)
-    {
-        let Query(p) = Query::<Params>::try_from_uri(req.uri())
-            .map_err(|_| ApiError::bad_request("参数无效"))?;
-        if p.get("history_source").is_some_and(|s| s == "archive")
-            || p.contains_key("generation")
-            || p.contains_key("archive_revision")
-        {
-            return Err(ApiError::service_unavailable(
-                "ARCHIVE_DISABLED",
-                "当前服务未启用归档",
-            ));
-        }
+    let path = req.uri().path().strip_prefix("/api/v1/").unwrap_or("");
+    if req.method() == Method::POST && path == "model/history/geometry/batch" {
+        return super::batch::dispatch(None, req, next).await;
+    }
+    if history_path(path) {
+        read_source(None, &mut params(&req)?).await?;
     }
     Ok(next.run(req).await)
 }
@@ -677,6 +712,86 @@ mod pilot_batch {
             404
         );
         assert_eq!(post(vec!["24384/2"; 17], "g:1:1").await?.status(), 400);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn disabled_never_serves_live_for_archive_pins() -> anyhow::Result<()> {
+        const PATH: &str = "/api/v1/model/history/geometry/batch";
+        let app = Router::new()
+            .route(PATH, post(|body: String| async move { body }))
+            .route("/api/v1/node/history-tree", get(|| async { "live" }))
+            .layer(middleware::from_fn(reject_disabled));
+        let batch = |query: &str, body: &str| {
+            app.clone().oneshot(
+                Request::post(format!("{PATH}{query}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+        };
+        for field in [
+            "history_source",
+            "generation",
+            "archive_revision",
+            "archive_dbnum",
+            "archive_sesno",
+            "archive_a",
+            "archive_b",
+            "archive_base_sesno",
+        ] {
+            let value = if field == "history_source" {
+                "archive"
+            } else {
+                "3"
+            };
+            let q = format!("?{field}={value}");
+            let body = json!({(field):value}).to_string();
+            let single = app
+                .clone()
+                .oneshot(Request::get(format!("/api/v1/node/history-tree{q}")).body(Body::empty())?)
+                .await?;
+            for r in [batch("", &body).await?, batch(&q, "{}").await?, single] {
+                assert_eq!(r.status(), 503, "{field}");
+                let data: Value = serde_json::from_slice(&to_bytes(r.into_body(), 8192).await?)?;
+                assert_eq!(data["code"], "ARCHIVE_DISABLED");
+            }
+        }
+        for q in ["", "?history_source=auto", "?history_source=live"] {
+            let body = r#"{ "dbnum":8000,"unit_refnos":["24384/1"] }"#;
+            let r = batch(q, body).await?;
+            assert_eq!(r.status(), 200);
+            assert_eq!(
+                to_bytes(r.into_body(), 8192).await?.as_ref(),
+                body.as_bytes()
+            );
+        }
+        assert_eq!(
+            batch("?history_source=live", r#"{"history_source":"archive"}"#)
+                .await?
+                .status(),
+            400
+        );
+        assert_eq!(
+            batch("?generation=1&generation=2", "{}").await?.status(),
+            400
+        );
+        assert_eq!(
+            batch(
+                "",
+                r#"{"history_source":"archive","history_source":"live"}"#
+            )
+            .await?
+            .status(),
+            400
+        );
         Ok(())
     }
 }

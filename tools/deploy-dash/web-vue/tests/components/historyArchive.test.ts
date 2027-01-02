@@ -65,7 +65,7 @@ describe('历史归档管理', () => {
 
   it('读取当前库进度和完整世代，按指定世代校验或备份', async () => {
     const w = await open();
-    expect(w.text()).toContain('待补录 2 次');
+    expect(w.text()).toContain('待补录 1 次');
     expect(w.text()).toContain('1 KiB');
     expect(w.text()).toContain('old-1');
     expect(w.text()).toContain('/1RX03-EQUI');
@@ -151,6 +151,33 @@ describe('历史归档管理', () => {
     Object.assign(state.dbnums[0], { gaps: null });
     await useHistoryArchive().refresh();
     expect(w.find('tbody .st-pill').text()).toBe('待核对');
+  });
+
+  it('取消后的缓存和冷启动都不进入待补录合计', async () => {
+    state.dbnums = [{ ...row, enabled: false, state: 'cancelled', gaps: 1 }];
+    const w = await open();
+    expect(w.text()).toContain('待补录 0 次');
+    expect(w.findAll('tbody tr')[0].findAll('td')[5].text()).toBe('—');
+    Object.assign(state.dbnums[0], { gaps: null });
+    await useHistoryArchive().refresh();
+    expect(w.text()).toContain('待补录 0 次');
+    state.dbnums.push({ ...row, dbnum: 8, gaps: 3 });
+    await useHistoryArchive().refresh();
+    expect(w.text()).toContain('待补录 3 次');
+    Object.assign(state.dbnums[1], { gaps: null });
+    await useHistoryArchive().refresh();
+    expect(w.text()).toContain('待补录：待核对');
+  });
+
+  it('维护失败不覆盖库水位，优先使用同次快照中的世代', async () => {
+    state.dbnums = [{ ...row, state: 'failed' }];
+    Object.assign(state.dbnums[0], { coverage: 'pending' });
+    Object.assign(state, { generations: versions });
+    const w = await open();
+    expect(w.find('tbody .st-pill').text()).toBe('待补录');
+    expect(w.text()).toContain('old-1');
+    expect(w.text()).toContain('备份全工程');
+    expect(sent).toHaveLength(1);
   });
 
   it('维护期间保留只读进度，维护结束后解除锁定', async () => {

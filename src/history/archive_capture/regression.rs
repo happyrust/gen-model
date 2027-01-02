@@ -234,3 +234,18 @@ fn proof_requires_primary_and_foreign_correspondence() {
     frame["sources"]["7998"]["sesno"] = json!(4);
     assert!(super::validate_proof(&frame).is_err());
 }
+
+#[test]
+fn wrong_anchor_role_is_rejected_before_loading() {
+    for (route, args) in [
+        ("node/history-manifest", "sesno=25&archive_base_sesno=724"),
+        ("node/history-tree","sesno=25&archive_a=724"),
+        ("element/attributes-at","sesno=25&archive_b=724"),
+        ("node/diff-summary","a=25&b=26&archive_sesno=724"),
+        ("element/attribute-diff","a=25&b=26&archive_base_sesno=724"),
+    ] {
+        let req = params(&format!("archive_dbnum=8000&dbnum=7998&refno=24382/17&{args}"));
+        let result=query(8000,"v1",&[724,726],route,&req, |_| panic!("unexpected load for {route}"));
+        assert!(result.is_err(),"{route}");
+    }
+}

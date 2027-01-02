@@ -66024,7 +66024,7 @@ var actions = {
 	verify: "校验",
 	rebuild: "重建",
 	compact: "合并小文件",
-	backup: "备份"
+	backup: "备份全工程"
 };
 var controls = {
 	pause: "暂停",
@@ -66098,8 +66098,8 @@ var useHistoryArchive = defineStore("historyArchive", () => {
 		try {
 			const next = await api$1(prefix + "status", { signal });
 			if (request.signal.aborted) return;
-			if (typeof next?.enabled !== "boolean" || typeof next.offline !== "boolean" || !Array.isArray(next.dbnums) || !Array.isArray(next.jobs)) throw new Error("无法识别历史归档状态，请核对服务版本。");
-			const data = next.enabled || next.offline ? await api$1(prefix + "generations", { signal }) : { generations: [] };
+			if (typeof next?.enabled !== "boolean" || typeof next.offline !== "boolean" || next.gaps_total != null && !count(next.gaps_total) || !Array.isArray(next.dbnums) || !Array.isArray(next.jobs)) throw new Error("无法识别历史归档状态，请核对服务版本。");
+			const data = next.generations !== void 0 ? next : next.enabled || next.offline ? await api$1(prefix + "generations", { signal }) : { generations: [] };
 			if (request.signal.aborted) return;
 			if (!Array.isArray(data?.generations) || data.generations.some((g) => !Array.isArray(g?.sites) || !g.generation || !Number.isInteger(g.dbnum)) || next.jobs.some((j) => !validId(j?.id) || !Number.isInteger(j.dbnum)) || next.dbnums.some((r) => !Number.isInteger(r?.dbnum) || r.dbnum <= 0 || typeof r.enabled !== "boolean" || !count(r.latest_sesno) || !count(r.archived_sesno) || !count(r.bytes) || r.gaps !== null && !count(r.gaps) || r.pending_apply != null && !count(r.pending_apply) || r.applied_sesno != null && !count(r.applied_sesno))) throw new Error("归档服务返回的数据不完整。");
 			status.value = next;
@@ -66167,7 +66167,7 @@ var useHistoryArchive = defineStore("historyArchive", () => {
 			verify: "检查已归档的记录和模型资产。",
 			rebuild: "重新采集当前库的历史，可能需要较长时间。请先确认空间充足。",
 			compact: "合并归档小文件，执行期间会占用额外磁盘空间。",
-			backup: "备份归档数据和模型资产，请确保目标磁盘空间充足。"
+			backup: "备份整个工程的全部世代、网格与订阅。恢复后自动补录，不恢复任务队列。"
 		}[action], action === "rebuild");
 	}
 	function control(job, action) {
@@ -66295,10 +66295,10 @@ var HistoryArchiveView_default = defineComponent({
 		}, { flush: "post" });
 		onUnmounted(store.stop);
 		const counts = computed$2(() => {
-			const rows = store.databases;
+			const rows = store.databases, active = rows.filter((r) => r.enabled);
 			return {
-				enabled: rows.filter((r) => r.enabled).length,
-				gaps: rows.some((r) => r.enabled && (r.gaps == null || r.reconcile_error)) ? null : rows.reduce((n, r) => n + (r.gaps ?? 0), 0),
+				enabled: active.length,
+				gaps: store.status?.gaps_total !== void 0 ? store.status.gaps_total : active.some((r) => r.gaps == null || r.reconcile_error) ? null : active.reduce((n, r) => n + (r.gaps ?? 0), 0),
 				bytes: rows.some((r) => !r.bytes && r.archived_sesno) ? -1 : rows.reduce((n, r) => n + r.bytes, 0)
 			};
 		});
@@ -66324,14 +66324,9 @@ var HistoryArchiveView_default = defineComponent({
 			"unknown"
 		].includes(key) ? "warn" : ["running", "queued"].includes(key) ? "busy" : "off";
 		function dbState(r) {
-			if (r.reconcile_error) return "error";
-			if (![
-				"idle",
-				"succeeded",
-				"current",
-				"ready"
-			].includes(r.state)) return r.state;
+			if (r.coverage) return r.coverage;
 			if (!r.enabled) return "disabled";
+			if (r.reconcile_error) return "error";
 			return r.gaps == null ? "unknown" : r.gaps ? "pending" : "current";
 		}
 		const jobControls = (state) => [state === "paused" ? "resume" : "pause", "cancel"];
@@ -66387,9 +66382,9 @@ var HistoryArchiveView_default = defineComponent({
 								}, toDisplayString(r.dbnum), 9, _hoisted_10)]),
 								createBaseVNode("td", null, toDisplayString(r.latest_sesno || "—"), 1),
 								createBaseVNode("td", null, toDisplayString(r.applied_sesno || "—"), 1),
-								createBaseVNode("td", null, toDisplayString(r.pending_apply ?? "—"), 1),
+								createBaseVNode("td", null, toDisplayString(r.enabled ? r.pending_apply ?? "—" : "—"), 1),
 								createBaseVNode("td", null, toDisplayString(r.archived_sesno || "—"), 1),
-								createBaseVNode("td", { class: normalizeClass({ warning: r.gaps }) }, toDisplayString(r.gaps ?? "—"), 3),
+								createBaseVNode("td", { class: normalizeClass({ warning: r.enabled && r.gaps }) }, toDisplayString(r.enabled ? r.gaps ?? "—" : "—"), 3),
 								createBaseVNode("td", null, toDisplayString(!r.bytes && r.archived_sesno ? "—" : capacity(r.bytes)), 1),
 								createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["st-pill", tone(dbState(r))]) }, toDisplayString(unref(states)[dbState(r)] || r.state), 3)]),
 								createBaseVNode("td", _hoisted_11, toDisplayString(r.generation || "—"), 1)
