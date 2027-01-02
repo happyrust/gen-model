@@ -119,6 +119,8 @@ def check_backend(info, commit):
 
 
 def make_spec(args):
+    variant = args.variant
+    branch = "develop" if variant == "hd" else "hh-develop"
     work = args.work
     base = ROOT.parent
     runtime = work / "runtime"
@@ -132,8 +134,14 @@ def make_spec(args):
     transform = read_json(work / "rs-source.json")
     require(rs_rev == args.rs_commit == transform["commit"]
             and transform["provider_sha256"] == sha256(work / "rs-build/src/datacenter/plat_auth.rs"),
-            "rs-server must be built from the selected hh-develop revision")
+            "rs-server must be built from the selected revision")
     require(gen_rev == args.commit, "gen-model commit mismatch")
+    if variant == "hd":
+        pins = read_json(STACK / "ci/release-inputs-hd.json")["sources"]
+        for name, pin in pins.items():
+            repo = base / name if name in ("rs-server", "plant-ui", "plant3d-web") else base / "vendor" / name
+            require(revision(repo) == pin["commit"], f"HD input drift: {name}")
+        require(pins["rs-server"]["branch"] == branch, "Wrong HD rs-server branch")
     core_rev = copy_resources(server, args.core, work)
     factory_template(ROOT / "scripts/templates/DbOption.factory.toml", work / "factory.toml")
     check_ui(ui / "web/public")
@@ -159,7 +167,13 @@ def make_spec(args):
         "web-vue": read_json(dash / "web-vue/package.json")["version"],
         "metadata-web": read_json(server / "web/metadata/package.json")["version"],
     }
-    require(set(ensure_versions.values()) == {info["version"]}, f"Component version skew: {ensure_versions}")
+    if variant == "hh":
+        require(set(ensure_versions.values()) == {info["version"]}, f"Component version skew: {ensure_versions}")
+    else:
+        # HD services and web packages have independent release trains.
+        require(all(ensure_versions.values()) and all(ensure_versions[key] == info["version"]
+                for key in ("stack", "deploy-agent", "deploy-dash", "web-vue")),
+                f"HD monitor version skew: {ensure_versions}")
     require(b"rs-server-version=" + rs_version.encode() + b"\0" in rs_bytes,
             "rs-server version mismatch")
     require("2.1.4+20250317.45013fc9" in output(runtime / "bin/surreal.exe", "version", cwd=work),
@@ -177,11 +191,11 @@ def make_spec(args):
         components.append(component)
 
     add("backend", info["version"], "模型后端", "gen-model", gen_rev, build_id=info["build_id"],
-        project_variant="hh", core_commit=core_rev, vendor_commits={
+        project_variant=variant, core_commit=core_rev, vendor_commits={
             name: revision(base / "vendor" / name)
             for name in ("e3d-model", "e3d-io", "e3d-attlib", "plant-mbd", "e3d-draft")})
-    add("rs-server", rs_version, "元数据服务", "rs-server", rs_rev, branch="hh-develop",
-        project_variant="hh", credential_provider=transform["credential_provider"], note="平台令牌由站点运行时提供")
+    add("rs-server", rs_version, "元数据服务", "rs-server", rs_rev, branch=branch,
+        project_variant=variant, credential_provider=transform["credential_provider"], note="平台令牌由站点运行时提供")
     add("plant-ui", ui_version, "Plant UI", "plant-ui", ui_rev)
     add("plant3d-web", web_version, "三维网页", "plant3d-web", web_rev)
     add("stack", entry_version, "部署入口", "gen-model", gen_rev)
@@ -192,7 +206,7 @@ def make_spec(args):
     for key, version in (("database", "2.1.4+20250317.45013fc9"), ("nginx", "1.30.5"),
                          ("mosquitto", "2.1.2"), ("vc-redist", "14.44.35211.0")):
         add(key, version, "SurrealDB" if key == "database" else key, archive_sha256=RUNTIME_SHA256)
-    name = f"Plant-Monitor-{args.version}-HH-win64"
+    name = f"Plant-Monitor-{args.version}-{variant.upper()}-win64"
     sources = dict(database_exe=runtime / REQUIRED["database"], backend_exe=backend,
                    rs_server_exe=rs_exe, nginx_exe=runtime / REQUIRED["nginx"],
                    nginx_mime_types=runtime / "bin/nginx/conf/mime.types",
@@ -203,7 +217,7 @@ def make_spec(args):
                    frontend_dist=web / "dist", plant_ui_web=ui / "web/public", e3d_schema=work / "schema",
                    deploy_dash_exe=dash / "target/release/deploy-dash.exe",
                    deploy_agent_exe=dash / "target/release/deploy-dash-agent.exe")
-    return dict(package_name=name, version=args.version, channel="release", components=components,
+    spec = dict(package_name=name, version=args.version, channel="release", components=components,
                 stage_dir=str(work / "stage"), out_dir=str(work / "dist"),
                 redactions=frontend_redactions(web / "dist"),
                 sources={k: str(v) for k, v in sources.items()}, include_backend_pdb=False,
@@ -211,8 +225,14 @@ def make_spec(args):
                 default_ports=dict(database=8009, backend=8022, rs_server=9098, frontend=3100),
                 frontend_version=dict(version=web_version, commit=web_rev,
                                       buildDate=datetime.now(timezone.utc).isoformat()),
-                release_note=f"{args.version} Windows x64 HH 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
+                release_note=f"{args.version} Windows x64 {variant.upper()} 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
                              "首次准备时自动创建本地数据库密码。请妥善保管站点配置。")
+
+    if variant == "hd":
+        spec["variants"] = {"hd": dict(rs_server_repo=str(server), backend_repo=str(ROOT),
+            **{k: spec["sources"][k] for k in ("backend_exe", "rs_server_exe",
+                "rs_server_resource", "rs_server_assets")})}
+    return spec
 
 
 def make_tools(package, version, web_version):
@@ -254,15 +274,18 @@ def main():
     parser.add_argument("--rs-commit", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--core", type=Path, default=ROOT.parent / "vendor/old-aios-core")
+    parser.add_argument("--variant", type=str.lower, choices=("hd", "hh"), default="hh")
     args = parser.parse_args()
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", args.version), "Invalid version")
     args.work = args.work.resolve()
     spec = make_spec(args)
     path = args.work / "spec.json"
     write_json(path, spec)
-    subprocess.run(["pwsh", "-NoProfile", "-File", STACK / "New-StackRelease.ps1", "-Spec", path], check=True)
+    selection = ["-Variant", "HD"] if args.variant == "hd" else []
+    subprocess.run(["pwsh", "-NoProfile", "-File", STACK / "New-StackRelease.ps1", "-Spec", path,
+                    *selection], check=True)
     package = args.work / "dist" / (spec["package_name"] + ".zip")
-    verify_delivery(package, args.rs_commit, complete=True)
+    verify_delivery(package, args.rs_commit, complete=True, variant=args.variant)
     tools = make_tools(package, next(c["version"] for c in spec["components"] if c["id"] == "deploy-agent"),
                        read_json(ROOT / "tools/deploy-dash/web-vue/package.json")["version"])
     verify_tools(tools, package)

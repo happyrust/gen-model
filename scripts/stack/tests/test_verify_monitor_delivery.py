@@ -37,7 +37,7 @@ class MonitorDeliveryTests(unittest.TestCase):
             self.files[entry] = b"stack-dashboard.ps1"
         self.server = dict(branch="hh-develop", commit=COMMIT, project_variant="hh")
 
-    def write(self, tamper=None, *, variant=None, backend=None):
+    def write(self, tamper=None, *, variant=None, backend=None, runtime=None):
         files = {name: dict(path=name, bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
                  for name, body in self.files.items()}
         paths = {"rs-server": "bin/rs-server.exe", "backend": "bin/aios-database.exe",
@@ -52,6 +52,8 @@ class MonitorDeliveryTests(unittest.TestCase):
                         components=list(parts.values()), agent=agent)
         if variant is not None:
             manifest["project_variant"] = variant
+        if runtime is not None:
+            manifest["history_runtime"] = runtime
         raw = json.dumps(manifest).encode()
         with ZipFile(self.zip, "w") as z:
             for name, body in self.files.items():
@@ -71,6 +73,40 @@ class MonitorDeliveryTests(unittest.TestCase):
             b"aios-project-variant=hd\0aios-package-build=1.0.0/0123456789ab/false\0"
         )
         return dict(variant="hd", version="1.0.0", commit="0123456789ab")
+
+    def test_history_requires_a_pinned_pair_even_if_manifest_is_rehashed(self):
+        from unittest.mock import patch
+        import verify_monitor_delivery as verify
+        libs = {"duckdb.dll": b"test-library", "ducklake.duckdb_extension": b"test-extension"}
+        pins = {name: hashlib.sha256(blob).hexdigest() for name, blob in libs.items()}
+        backend = self.hd()
+        def check(required=True):
+            return verify_delivery(self.zip, COMMIT, variant="hd", require_history_runtime=required)
+        self.write(variant="hd", backend=backend)
+        with self.assertRaisesRegex(ValueError, "DuckLake"):
+            check()
+        with patch.dict(verify.PLATFORMS, {"windows-x64": pins}):
+            meta = dict(schema_version=4, platform="windows-x64", version=verify.VERSION)
+            for name, blob in libs.items():
+                self.files["bin/duckdb/" + name] = blob
+            self.write(variant="hd", backend=backend, runtime=meta)
+            self.assertEqual(check(), len(self.files) + 1)
+            for bad in (None, meta | {"version": "0"}, meta | {"platform": "linux-x64"},
+                        meta | {"schema_version": 3}):
+                self.write(variant="hd", backend=backend, runtime=bad)
+                with self.assertRaisesRegex(ValueError, "DuckLake"):
+                    check()
+            for name in libs:
+                path = "bin/duckdb/" + name
+                saved = self.files.pop(path)
+                self.write(variant="hd", backend=backend, runtime=meta)
+                with self.assertRaisesRegex(ValueError, "DuckLake"):
+                    check(False)
+                self.files[path] = b"changed"
+                self.write(variant="hd", backend=backend, runtime=meta)
+                with self.assertRaisesRegex(ValueError, "DuckLake"):
+                    check()
+                self.files[path] = saved
 
     def test_hd_checks_both_binaries_and_the_requested_variant(self):
         self.write(variant="hd", backend=self.hd())

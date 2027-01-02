@@ -145,7 +145,7 @@ jobs:
           $env:HOMEDRIVE = $env:USERPROFILE.Substring(0,2)
           $env:HOMEPATH = $env:USERPROFILE.Substring(2)
           $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
-          & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
+          & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Variant HH -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
 
       - name: Seal tested Windows files
         run: python -B gen-model/scripts/stack/ci/publish_monitor.py stage

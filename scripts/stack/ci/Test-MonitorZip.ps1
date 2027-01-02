@@ -5,7 +5,8 @@
 param(
     [Parameter(Mandatory)][string]$Package,
     [Parameter(Mandatory)][string]$RsCommit,
-    [Parameter(Mandatory)][string]$Work
+    [Parameter(Mandatory)][string]$Work,
+    [ValidateSet('HD','HH')][string]$Variant = 'HD'
 )
 $ErrorActionPreference = 'Stop'
 $archive = (Resolve-Path -LiteralPath $Package).Path
@@ -23,7 +24,8 @@ $env:TEMP = $env:TMP = $env:TMPDIR = $workDir
 if ([IO.Path]::GetTempPath().TrimEnd('\') -ne $workDir) { throw 'Invalid temporary directory' }
 $root = Join-Path $workDir 'package'
 $projects = Join-Path $workDir 'projects'
-python.exe -B (Join-Path $stackDir 'verify_monitor_delivery.py') $archive --rs-commit $RsCommit --complete
+$kind = $Variant.ToLowerInvariant()
+python.exe -B (Join-Path $stackDir 'verify_monitor_delivery.py') $archive --rs-commit $RsCommit --variant $kind --complete
 if ($LASTEXITCODE) { throw 'ZIP verification failed' }
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $root)
 $manifest = Get-Content -LiteralPath "$root\release.json" -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -127,7 +129,7 @@ try {
         Assert-Monitor ($policy.enabled -eq $enable -and $policy.revision -eq ($old+1) -and $policy.scope_mode -eq 'monitored') 'RVM policy round trip'
     }
     $meta = (Read-MonitorEndpoint $ports.rs_server '/api/metadata/meta').Content | ConvertFrom-Json
-    Assert-Monitor ($meta.projectVariant -eq 'hh' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HH metadata and database'
+    Assert-Monitor ($meta.projectVariant -eq $kind -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) "$kind metadata and database"
     Assert-Monitor ((Read-MonitorEndpoint $ports.rs_server '/assets/metadata/index.html').Content -match 'id="app"') 'metadata UI'
     Assert-Monitor ((Read-MonitorEndpoint $ports.frontend '/').Content -match 'id="app"') 'nginx frontend'
     $viaProxy = (Read-MonitorEndpoint $ports.frontend '/api/v1/health').Content | ConvertFrom-Json
@@ -172,7 +174,7 @@ $report = [ordered]@{
     rs_commit = $RsCommit
     fixture = 'PortableBlank'
     essential_libraries = $health.essential_data.reached
-    checks = @('agent-auth','dashboard','rvm-launcher-hashes','rvm-switch-roundtrip','process-hashes','database-loopback','backend-connected','essential-data','metadata-hh','nginx-proxy','plant-ui','shutdown')
+    checks = @('agent-auth','dashboard','rvm-launcher-hashes','rvm-switch-roundtrip','process-hashes','database-loopback','backend-connected','essential-data',"metadata-$kind",'nginx-proxy','plant-ui','shutdown')
     checked_at = [DateTime]::UtcNow.ToString('o')
 }
 $report | ConvertTo-Json | Set-Content "$dist\smoke.json" -Encoding utf8

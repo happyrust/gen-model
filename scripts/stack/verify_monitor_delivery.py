@@ -10,6 +10,10 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "history_archive"))
+from stage_runtime import PLATFORMS, VERSION
+
+
 REQUIRED = {
     "database": "bin/surreal.exe", "backend": "bin/aios-database.exe",
     "rs-server": "bin/rs-server.exe", "plant-ui": "web/index.html",
@@ -165,7 +169,19 @@ def check_complete(archive, manifest, components, variant):
             "前端提交不一致")
 
 
-def verify_delivery(path, expected, *, complete=False, variant="hh"):
+def verify_history(manifest, required):
+    expected = {"bin/duckdb/" + name: digest for name, digest in PLATFORMS["windows-x64"].items()}
+    found = {f["path"]: f["sha256"] for f in manifest["files"]
+             if f["path"].lower().startswith("bin/duckdb/")}
+    if not required and not found and "history_runtime" not in manifest:
+        return
+    require(found == expected, "DuckLake 运行库缺失、平台错误或文件指纹不符")
+    require(manifest.get("history_runtime") == dict(
+        schema_version=4, platform="windows-x64", version=VERSION),
+        "DuckLake 归档能力和运行库版本不符")
+
+
+def verify_delivery(path, expected, *, complete=False, variant="hh", require_history_runtime=False):
     """Keep the original HH CI contract for existing Python callers. The CLI selects HD by default."""
     require(variant in BRANCH, "未知项目类型")
     require(re.fullmatch(r"[a-f0-9]{40}", expected), f"请提供独立核对过的 {BRANCH[variant]} 完整提交号")
@@ -179,6 +195,7 @@ def verify_delivery(path, expected, *, complete=False, variant="hh"):
         require(len(components) == len(manifest["components"]), "清单有重复组件")
         if variant == "hd" or "project_variant" in manifest or "variant" in manifest:
             require(matches_variant(manifest, variant), "清单项目类型与目标不符")
+        verify_history(manifest, require_history_runtime or (complete and variant == "hd"))
         verify_server(archive, components["rs-server"], expected, variant)
         if variant == "hd":
             verify_hd_backend(archive, components["backend"])
@@ -219,9 +236,12 @@ def main():
                         help="目标变体，默认 HD；HH 发布须显式指定 hh")
     parser.add_argument("--rs-commit", required=True, help="目标 rs-server 分支的完整提交号")
     parser.add_argument("--complete", action="store_true", help="要求 CI 的完整 Windows 运行时、资源和版本清单")
+    parser.add_argument("--require-history-runtime", action="store_true",
+                        help="要求已固定版本的 Windows DuckDB 和 DuckLake 运行库")
     args = parser.parse_args()
     try:
-        count = verify_delivery(args.package, args.rs_commit, complete=args.complete, variant=args.variant)
+        count = verify_delivery(args.package, args.rs_commit, complete=args.complete, variant=args.variant,
+                                require_history_runtime=args.require_history_runtime)
     except (ValueError, OSError, BadZipFile, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print(f"监控包校验失败　{exc}", file=sys.stderr)
         return 1

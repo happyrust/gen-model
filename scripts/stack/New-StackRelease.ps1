@@ -75,7 +75,9 @@ if ($Variant) {
     $Variant = $Variant.ToLowerInvariant()
     $selected = Opt $variants $Variant
     if (-not $selected) { Fail "说明文件缺少 variants.$Variant，不能回退到其他项目的程序" }
-    $name += "-$Variant"
+    if (!$name.EndsWith("-$Variant-win64", [StringComparison]::OrdinalIgnoreCase)) {
+        $name += "-$Variant"
+    }
 }
 $stage = $Stage
 if (-not $stage) { $stage = [string](Opt $s 'stage_dir' '') }
@@ -185,10 +187,16 @@ foreach ($rvmScriptName in 'run_ams_c_entrymacro.bat', 'launch_detached.ps1') {
     }
     Copy-One $launcher "bin\scripts\e3d\$rvmScriptName"
 }
+$historyRuntime = $null
+if ($Variant -eq 'hd' -and (Opt $s 'channel' '') -eq 'release' -and !$env:AIOS_HISTORY_RUNTIME_INPUT) {
+    Fail 'HD 正式完整包必须配置 AIOS_HISTORY_RUNTIME_INPUT'
+}
 if ($env:AIOS_HISTORY_RUNTIME_INPUT) {
     $stageTool = Join-Path $PSScriptRoot '../history_archive/stage_runtime.py'
-    & python $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin')
+    $stageResult = & python -B $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin') --json
     if ($LASTEXITCODE -ne 0) { throw "DuckLake runtime validation failed" }
+    $historyRuntime = $stageResult | ConvertFrom-Json
+    if (!$historyRuntime.version -or $historyRuntime.platform -ne 'windows-x64') { Fail 'DuckLake 运行库清单无效' }
 }
 
 if ([bool](Opt $s 'include_backend_pdb' $true)) {
@@ -564,6 +572,19 @@ foreach ($c in $rawComponents) {
 }
 
 if ($selected) {
+    # Only supplementary build provenance may come from the spec, not identity or dirty flags.
+    foreach ($component in $rawComponents) {
+        $partId = Opt $component 'id' ''
+        if ($partId -eq 'backend') {
+            foreach ($field in 'build_id','core_commit','vendor_commits') {
+                $value = Opt $component $field
+                if ($value) { $identity.backend[$field] = $value }
+            }
+        }
+        if ($partId -eq 'rs-server' -and (Opt $component 'credential_provider')) {
+            $identity.rs['credential_provider'] = Opt $component 'credential_provider'
+        }
+    }
     [void]$componentsList.Add($identity.backend)
     [void]$componentsList.Add($identity.rs)
 }
@@ -782,6 +803,7 @@ $manifest = [ordered]@{
     files = $files
 }
 if ($selected) { $manifest['project_variant'] = $Variant }
+if ($historyRuntime) { $manifest['history_runtime'] = $historyRuntime }
 if ($null -ne $agentDoc) {
     $manifest['agent'] = $agentDoc
 }
