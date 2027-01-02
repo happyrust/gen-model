@@ -10,11 +10,11 @@ watch(() => fleet.epoch, () => { void store.enter(); }, { flush: 'post' });
 onUnmounted(store.stop);
 
 const counts = computed(() => {
-  const rows = store.databases;
+  const rows = store.databases, active = rows.filter(r => r.enabled);
   return {
-    enabled: rows.filter(r => r.enabled).length,
-    gaps: rows.some(r => r.enabled && (r.gaps == null || r.reconcile_error))
-      ? null : rows.reduce((n, r) => n + (r.gaps ?? 0), 0),
+    enabled: active.length,
+    gaps: store.status?.gaps_total !== undefined ? store.status.gaps_total : active.some(r => r.gaps == null || r.reconcile_error)
+      ? null : active.reduce((n, r) => n + (r.gaps ?? 0), 0),
     bytes: rows.some(r => !r.bytes && r.archived_sesno) ? -1 : rows.reduce((n, r) => n + r.bytes, 0)
   };
 });
@@ -28,9 +28,9 @@ const tone = (key: string) => ['succeeded', 'ready', 'current'].includes(key) ? 
   : ['error', 'failed'].includes(key) ? 'bad' : ['partial', 'paused', 'pending', 'unknown'].includes(key) ? 'warn'
     : ['running', 'queued'].includes(key) ? 'busy' : 'off';
 function dbState(r: Db) {
-  if (r.reconcile_error) return 'error';
-  if (!['idle', 'succeeded', 'current', 'ready'].includes(r.state)) return r.state;
+  if (r.coverage) return r.coverage;
   if (!r.enabled) return 'disabled';
+  if (r.reconcile_error) return 'error';
   return r.gaps == null ? 'unknown' : r.gaps ? 'pending' : 'current';
 }
 const jobControls = (state: string) => [state === 'paused' ? 'resume' : 'pause', 'cancel'] as const;
@@ -61,8 +61,8 @@ const tasks = [...operations, 'compact', 'rebuild'] as const;
                 <tr v-for="r in store.databases" :key="r.dbnum" :class="{ selected: store.selected === r.dbnum }">
                   <td><button type="button" class="link-btn" :aria-pressed="store.selected === r.dbnum" @click="store.selected = r.dbnum">{{ r.dbnum }}</button></td>
                   <td>{{ r.latest_sesno || '—' }}</td><td>{{ r.applied_sesno || '—' }}</td>
-                  <td>{{ r.pending_apply ?? '—' }}</td><td>{{ r.archived_sesno || '—' }}</td>
-                  <td :class="{ warning: r.gaps }">{{ r.gaps ?? '—' }}</td><td>{{ !r.bytes && r.archived_sesno ? '—' : capacity(r.bytes) }}</td>
+                  <td>{{ r.enabled ? r.pending_apply ?? '—' : '—' }}</td><td>{{ r.archived_sesno || '—' }}</td>
+                  <td :class="{ warning: r.enabled && r.gaps }">{{ r.enabled ? r.gaps ?? '—' : '—' }}</td><td>{{ !r.bytes && r.archived_sesno ? '—' : capacity(r.bytes) }}</td>
                   <td><span class="st-pill" :class="tone(dbState(r))">{{ states[dbState(r)] || r.state }}</span></td><td class="wrap-text">{{ r.generation || '—' }}</td>
                 </tr>
               </tbody>

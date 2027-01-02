@@ -1,7 +1,7 @@
 //! Offline maintenance operates on business tables, never by copying a live catalog/WAL.
 use super::{
     engine::literal,
-    store::{self, Store},
+    store::{self, Generation, Store, unique},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -11,6 +11,14 @@ use std::{
     io::Write,
     path::Path,
 };
+
+pub(super) const BACKUP_MARKER: &[u8] = b"v4:subscriptions";
+
+pub(super) fn project_sessions(generations: &[Generation]) -> Result<usize> {
+    generations.iter().try_fold(0usize, |n, g| {
+        n.checked_add(g.sessions).context("工程保存数溢出")
+    })
+}
 
 fn stamp(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut f = File::create_new(dir.join(name))?;
@@ -32,7 +40,7 @@ impl Store {
         let mut current = BTreeSet::new();
         let mut dbs = BTreeSet::new();
         let mut rows = vec![];
-        let mut total = 0usize;
+        let total = project_sessions(&generations)?;
         for gen_row in generations {
             let k = &gen_row.generation;
             ensure!(seen.insert(k.clone()), "重复世代 {k}");
@@ -78,7 +86,7 @@ impl Store {
             rows.push(json!({"generation":k,"dbnum":gen_row.dbnum,"current":gen_row.current,
                 "first":gen_row.first_sesno,"last":gen_row.last_sesno,"sessions":checked,
                 "meshes":assets.len(),"chain":chain,"digest":store::hash(&serde_json::to_vec(&(records,assets,&gen_row))?)}));
-            total += checked;
+            ensure!(checked == gen_row.sessions, "归档保存数不一致");
         }
         ensure!(current == dbs, "有库缺少当前世代");
         for name in [
@@ -106,20 +114,59 @@ impl Store {
                 "孤立表记录 {name}"
             );
         }
-        Ok(
-            json!({"ok":true,"schema_version":self.schema_version,"legacy_unverified":self.schema_version==3,
+        let mut report = json!({"ok":true,"schema_version":self.schema_version,"legacy_unverified":self.schema_version==3,
             "project":self.identity.project,"mdb":self.identity.mdb,"namespace":self.identity.namespace,
-            "generations":rows,"sessions":total}),
-        )
+            "generations":rows,"sessions":total});
+        if self.schema_version == 4 {
+            report["subscriptions"] = json!(self.subscriptions()?);
+        }
+        Ok(report)
     }
 
-    pub(super) fn copy_verified(&mut self, out: &Path, backup: Option<&str>) -> Result<Value> {
+    fn checked_report(&mut self) -> Result<Value> {
+        let mut report = self.report()?;
+        let file = self.root.join("backup.json");
+        if !file.try_exists()? {
+            return Ok(report);
+        }
+        let saved: Value = serde_json::from_slice(&fs::read(file)?)?;
+        if saved.get("subscriptions").is_none() {
+            let label = fs::read(self.root.join("complete"))?;
+            ensure!(
+                !label.is_empty()
+                    && label
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "备份清单缺少订阅证据"
+            );
+            let mut legacy = report.clone();
+            legacy
+                .as_object_mut()
+                .context("归档报告无效")?
+                .remove("subscriptions");
+            ensure!(legacy == saved, "旧备份清单不一致");
+            report["subscriptions_verified"] = json!(false);
+        } else {
+            ensure!(
+                fs::read(self.root.join("complete"))? == BACKUP_MARKER && report == saved,
+                "备份清单与实际内容不一致"
+            );
+        }
+        Ok(report)
+    }
+
+    fn copy_verified(&mut self, out: &Path, backup: bool) -> Result<Value> {
         ensure!(self.schema_version == 4, "旧版归档只读保留，不允许迁移");
-        let report = self.report()?;
-        self.copy_checked(out, backup, report)
-    }
-
-    fn copy_checked(&mut self, out: &Path, backup: Option<&str>, report: Value) -> Result<Value> {
+        let mut report = self.checked_report()?;
+        let legacy = report.get("subscriptions_verified") == Some(&Value::Bool(false));
+        if legacy {
+            ensure!(!backup, "旧备份订阅未核验，请先恢复到新目录");
+            report
+                .as_object_mut()
+                .context("归档报告无效")?
+                .remove("subscriptions_verified");
+            report["subscriptions"] = json!([]);
+        }
         let parent = out.parent().context("目标目录无上级目录")?;
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -136,10 +183,13 @@ impl Store {
         fs::create_dir(&out).context("目标必须是不存在的新目录")?;
         stamp(&out, ".incomplete", b"unpublished")?;
         self.copy_tables(&out)?;
-        if backup.is_none() {
+        if !backup {
             // Restored projects start with an empty cache. Never import on-demand rows.
             let mut engine = super::engine::Engine::open(&store::runtime()?, &out, false)?;
             engine.exec(include_str!("schema.sql"))?;
+            if legacy {
+                engine.exec("DELETE FROM hist.archive_enabled")?;
+            }
         }
         let mut restored =
             Store::open_inner(&out, &store::runtime()?, None).context("打开复制副本失败")?;
@@ -148,46 +198,114 @@ impl Store {
             "备份回读与来源不一致"
         );
         drop(restored);
-        if let Some(label) = backup {
+        if backup {
             stamp(&out, "backup.json", &serde_json::to_vec(&report)?)?;
-            stamp(&out, "complete", label.as_bytes())?;
+            stamp(&out, "complete", BACKUP_MARKER)?;
         } else {
             stamp(&out, "archive-v4", b"4")?;
         }
         fs::remove_file(out.join(".incomplete"))?;
         #[cfg(unix)]
         File::open(&out)?.sync_all()?;
+        if legacy {
+            report["subscriptions_verified"] = json!(false);
+        }
         Ok(report)
+    }
+    pub(super) fn backup(&mut self) -> Result<()> {
+        store::check_capacity(&self.root)?;
+        let backup = self.root.join("backups").join(unique());
+        fs::create_dir_all(backup.parent().context("缺少备份上级目录")?)?;
+        self.copy_verified(&backup, true)?;
+        Ok(())
+    }
+
+    fn copy_tables(&mut self, backup: &Path) -> Result<()> {
+        let uri = literal(&format!(
+            "ducklake:{}",
+            super::engine::native_path(&backup.join("history.ducklake"))?
+        ));
+        self.db.exec(&format!("ATTACH {uri} AS saved"))?;
+        // Bound the JSON materialized per statement under DuckDB’s 768 MiB limit.
+        let copied = (|| -> Result<()> {
+            let db = &mut self.db;
+            let generations = db.rows("SELECT generation FROM hist.source_generations")?;
+            for name in [
+                "archive_identity",
+                "source_generations",
+                "archive_enabled",
+                "sessions",
+                "source_dependencies",
+                "archive_batches",
+            ] {
+                db.exec(&format!(
+                    "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name}"
+                ))
+                .with_context(|| format!("备份目录表 {name}"))?;
+            }
+            for name in [
+                "attribute_changes",
+                "hierarchy_changes",
+                "model_instances",
+                "model_checkpoints",
+                "mesh_assets",
+                "element_changes",
+            ] {
+                db.exec(&format!(
+                    "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name} LIMIT 0"
+                ))?;
+                for generation in &generations {
+                    let g = literal(generation);
+                    let sessions = db.rows(&format!(
+                        "SELECT sesno FROM hist.sessions WHERE generation={g} ORDER BY chain_pos"
+                    ))?.into_iter().map(|v| v.parse::<u32>()).collect::<Result<Vec<_>, _>>()?;
+                    for span in sessions.chunks(16) {
+                        let lo = span[0];
+                        let hi = span[span.len() - 1];
+                        db.exec(&format!(
+                            "INSERT INTO saved.{name} SELECT * FROM hist.{name} WHERE generation={g} AND sesno BETWEEN {lo} AND {hi}"
+                        )).with_context(|| format!("备份 {name} 保存 {lo} 到 {hi}"))?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.db.exec("DETACH saved")?;
+        copied?;
+        let dest = backup.join("meshes");
+        fs::create_dir_all(&dest)?;
+        for k in self
+            .db
+            .rows("SELECT DISTINCT mesh_id FROM hist.mesh_assets")?
+        {
+            ensure!(store::valid_mesh(&k), "非法资产标识");
+            let name = format!("{k}.mesh");
+            let target = dest.join(&name);
+            fs::copy(self.root.join("meshes").join(&name), &target)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(target)?
+                .sync_all()?;
+        }
+
+        Ok(())
     }
 }
 
 pub fn verify_archive(root: &Path) -> Result<Value> {
-    let mut db = Store::open(root, &store::runtime()?, None)?;
-    let report = db.report()?;
-    if root.join("backup.json").try_exists()? {
-        ensure!(
-            report == serde_json::from_slice::<Value>(&fs::read(root.join("backup.json"))?)?,
-            "备份清单不一致"
-        );
-    }
-    Ok(report)
+    Store::open(root, &store::runtime()?, None)?.checked_report()
 }
 pub fn backup_archive(root: &Path, out: &Path) -> Result<Value> {
-    Store::open(root, &store::runtime()?, None)?.copy_verified(out, Some("v4"))
+    Store::open(root, &store::runtime()?, None)?.copy_verified(out, true)
 }
 pub fn restore_archive(backup: &Path, root: &Path) -> Result<Value> {
     ensure!(!root.try_exists()?, "恢复目标必须是不存在的新目录");
     let mut db = Store::open(backup, &store::runtime()?, None)?;
     ensure!(
-        db.schema_version == 4 && backup.join("complete").is_file(),
+        backup.join("complete").is_file() && backup.join("backup.json").is_file(),
         "仅恢复已完成的 v4 备份"
     );
-    let report = db.report()?;
-    ensure!(
-        report == serde_json::from_slice::<Value>(&fs::read(backup.join("backup.json"))?)?,
-        "备份清单与实际内容不一致"
-    );
-    db.copy_checked(root, None, report)
+    db.copy_verified(root, false)
 }
 
 /// Independent cold re-evaluation. Deliberately do not pass a predecessor

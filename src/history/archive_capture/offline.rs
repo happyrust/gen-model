@@ -106,6 +106,32 @@ fn tags(v: &Value, k: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
+struct SavePins {
+    current: Option<u32>,
+    base: Option<u32>,
+    a: Option<u32>,
+    b: Option<u32>,
+}
+
+impl SavePins {
+    fn parse(route: &str, p: &Params) -> Result<Self> {
+        let pair = matches!(route, "node/diff-summary" | "element/attribute-diff");
+        let point = matches!(route, "node/history-manifest" | "node/history-level" |
+            "node/history-tree" | "model/history/geometry" | "element/attributes-at");
+        let pin = |key, allowed| {
+            if !allowed && p.contains_key(key) { return Err(invalid(key)); }
+            number(p, key)
+        };
+        Ok(Self {
+            current: pin("archive_sesno", point && p.contains_key("sesno"))?,
+            base: pin("archive_base_sesno", route == "node/history-manifest" && p.contains_key("base_sesno"))?,
+            a: pin("archive_a", pair)?,
+            b: pin("archive_b", pair)?,
+        })
+    }
+}
+
 pub fn query(
     dbnum: u32,
     revision: &str,
@@ -155,6 +181,7 @@ pub fn query_shared(
         return Err(Error::new("INVALID_REFNO", "参考号与历史库不匹配"));
     }
     let mut repo = Archive {
+        pins: SavePins::parse(route, params)?,
         dbnum,
         db,
         revision,
@@ -174,7 +201,7 @@ pub fn query_shared(
         "model/history/geometry" => repo.geometry(params, &k),
         "element/attributes-at" => {
             let at = required(params, "sesno")?;
-            let frame = repo.at(at, &k, number(params, "archive_sesno")?)?;
+            let frame = repo.at(at, &k, repo.pins.current)?;
             let fields = props(&frame, &k)?;
             let node = rows(&frame, "nodes")?.iter().find(|n| n["refno"] == k);
             if node.is_none() && fields.is_some() {
@@ -203,8 +230,8 @@ pub fn query_shared(
             if a >= b {
                 return Err(Error::new("INVALID_VERSION_PAIR", "A 必须早于 B"));
             }
-            let old = repo.at(a, &k, number(params, "archive_a")?)?;
-            let new = repo.at(b, &k, number(params, "archive_b")?)?;
+            let old = repo.at(a, &k, repo.pins.a)?;
+            let new = repo.at(b, &k, repo.pins.b)?;
             if old["sesno"].as_u64() >= new["sesno"].as_u64() {
                 return Err(Error::new("INVALID_VERSION_PAIR", "归档主链顺序不一致"));
             }
@@ -236,6 +263,7 @@ pub fn query_shared(
 }
 
 struct Archive<'a, F> {
+    pins: SavePins,
     dbnum: u32,
     db: u32,
     revision: &'a str,
@@ -293,7 +321,9 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
             if pin["sesno"] != at || pin["dbnum"] != db {
                 return Err(stale());
             }
-            present(&row)?;
+            if !present(&row)? && rows(&row, "units")?.iter().any(|u| u["unit_refno"] == k) {
+                return Err(missing("跨库单元缺少归属节点"));
+            }
             return Ok(row);
         }
         let mut matched = None;
@@ -311,7 +341,7 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
     }
     fn geometry(&mut self, p: &Params, k: &str) -> Result<Value> {
         let at = required(p, "sesno")?;
-        let row = self.at(at, k, number(p, "archive_sesno")?)?;
+        let row = self.at(at, k, self.pins.current)?;
         let u = rows(&row, "units")?
             .iter()
             .find(|u| u["unit_refno"] == k)
@@ -380,14 +410,14 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
             _ => return Err(invalid("sesno")),
         };
         let subtree = route == "node/history-level" || scope(p)?;
-        let current = self.at(at, k, number(p, "archive_sesno")?)?;
+        let current = self.at(at, k, self.pins.current)?;
         let frame = Frame::from_scope(&current, k, subtree)?;
         if route == "node/history-manifest" {
             let base = number(p, "base_sesno")?;
             if (base.is_some() || index(p, "offset", 0)? > 0) && !p.contains_key("revision") {
                 return Err(bad_page());
             }
-            let primary_base = number(p, "archive_base_sesno")?;
+            let primary_base = self.pins.base;
             let prior = base.map(|s| self.at(s, k, primary_base)).transpose()?;
             let base_frame = prior
                 .as_deref()
