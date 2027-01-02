@@ -83,6 +83,7 @@ async fn guard(request: Request, next: Next) -> Result<Response, ApiError> {
 }
 async fn status(State(a): State<Service>) -> Reply {
     let mut info = a.status().await.map_err(unavailable)?;
+    info["configured"] = json!(a.host.is_some());
     info["schema_version"] = json!(a.schema_version);
     info["legacy_unverified"] = json!(a.schema_version == 3);
     Ok(Json(info))
@@ -426,8 +427,11 @@ async fn archive_dispatch(
     }
     Ok(next.run(req).await)
 }
-async fn disabled() -> Json<Value> {
-    Json(json!({"enabled":false,"offline":false,"jobs":[],"dbnums":[]}))
+fn disabled(startup_error: Option<&'static str>) -> Json<Value> {
+    Json(json!({
+        "enabled": false, "offline": false, "jobs": [], "dbnums": [],
+        "configured": startup_error.is_some(), "startup_error": startup_error
+    }))
 }
 async fn reject_disabled(req: Request, next: Next) -> Result<Response, ApiError> {
     let path = req.uri().path().strip_prefix("/api/v1/").unwrap_or("");
@@ -441,15 +445,26 @@ async fn reject_disabled(req: Request, next: Next) -> Result<Response, ApiError>
 }
 pub(crate) fn install(app: Router<AppState>, state: &AppState) -> Router<AppState> {
     let configured = std::env::var_os("AIOS_HISTORY_ARCHIVE_DIR").filter(|p| !p.is_empty());
+    let mut startup_error = None;
     if let Some(path) = configured {
+        let root = PathBuf::from(path);
         let start = || {
-            anyhow::ensure!(
-                aios_database::options::store_mode() == aios_database::options::StoreMode::RocksDb,
-                "仅持久库可启用归档写入"
-            );
-            let root = PathBuf::from(path);
-            anyhow::ensure!(root.is_absolute(), "归档路径必须是绝对路径");
-            Archive::open(&root, Some(state.clone()))
+            if aios_database::options::store_mode() != aios_database::options::StoreMode::RocksDb {
+                return Err("ARCHIVE_REQUIRES_ROCKSDB");
+            }
+            if !root.is_absolute() {
+                return Err("ARCHIVE_INVALID_DIRECTORY");
+            }
+            let bin = super::store::runtime().map_err(|_| "ARCHIVE_RUNTIME_MISSING")?;
+            if !bin.join(libloading::library_filename("duckdb")).is_file()
+                || !bin.join("ducklake.duckdb_extension").is_file()
+            {
+                return Err("ARCHIVE_RUNTIME_MISSING");
+            }
+            Archive::open(&root, Some(state.clone())).map_err(|e| {
+                log::error!("历史归档未启动，在线服务继续运行：{e:#}");
+                "ARCHIVE_OPEN_FAILED"
+            })
         };
         match start() {
             Ok(a) => {
@@ -459,10 +474,16 @@ pub(crate) fn install(app: Router<AppState>, state: &AppState) -> Router<AppStat
                     .layer(axum::Extension(HistoricalMeshes::new(a.clone())))
                     .layer(middleware::from_fn_with_state(a, archive_dispatch));
             }
-            Err(e) => log::error!("历史归档未启动，在线服务继续运行：{e:#}"),
+            Err(code) => {
+                log::warn!("历史归档未启用：{code}");
+                startup_error = Some(code);
+            }
         }
     }
-    app.route("/api/v1/history-archive/status", get(disabled))
+    app.route(
+        "/api/v1/history-archive/status",
+        get(move || async move { disabled(startup_error) }),
+    )
         .layer(middleware::from_fn(reject_disabled))
 }
 async fn asset(State(a): State<Service>, req: Request) -> Response {
@@ -721,6 +742,21 @@ mod source_tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
+
+    #[test]
+    fn disabled_status_distinguishes_unconfigured_and_failed_without_paths() {
+        let Json(off) = disabled(None);
+        assert_eq!(off["configured"], false);
+        assert!(off["startup_error"].is_null());
+        let Json(failed) = disabled(Some("ARCHIVE_OPEN_FAILED"));
+        assert_eq!(failed["configured"], true);
+        assert_eq!(failed["startup_error"], "ARCHIVE_OPEN_FAILED");
+        for status in [off, failed] {
+            assert_eq!(status["enabled"], false);
+            assert_eq!(status["jobs"], json!([]));
+            assert_eq!(status["dbnums"], json!([]));
+        }
+    }
 
     #[tokio::test]
     async fn disabled_never_serves_live_for_archive_pins() -> anyhow::Result<()> {
