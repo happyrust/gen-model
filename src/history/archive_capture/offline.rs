@@ -119,7 +119,7 @@ impl SavePins {
         let pair = matches!(route, "node/diff-summary" | "element/attribute-diff");
         let point = matches!(route, "node/history-manifest" | "node/history-level" |
             "node/history-tree" | "model/history/geometry" | "element/attributes-at");
-        let pin = |key, allowed| {
+        let pin = |key, allowed: bool| {
             if !allowed && p.contains_key(key) { return Err(invalid(key)); }
             number(p, key)
         };
